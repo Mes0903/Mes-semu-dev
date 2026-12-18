@@ -11,6 +11,8 @@ $(if $(INITRD_DATA),,$(error Failed to resolve prebuilt artifact output for root
 $(if $(TEST_TOOLS_DATA),,$(error Failed to resolve prebuilt artifact output for test-tools))
 
 PREBUILT_ARTIFACTS := $(KERNEL_DATA) $(INITRD_DATA) $(TEST_TOOLS_DATA)
+# A local test-tools variant with its own filename, outside the CI registry.
+VIRGL_DATA := test-tools-virgl.img
 
 PREBUILT_URL ?= https://github.com/sysprog21/semu/releases/download/prebuilt
 
@@ -18,9 +20,15 @@ PREBUILT_URL ?= https://github.com/sysprog21/semu/releases/download/prebuilt
 # artifacts. Source builds stay explicit through `make build-artifacts`; CI owns
 # recipe-key/cache decisions separately under .ci/prebuilt.
 define download_prebuilt_artifact
-$(1):
-	$$(Q)printf '  GET\t$$@\n'
-	$$(Q)PREBUILT_URL="$$(PREBUILT_URL)" scripts/prebuilt/download-release-artifact.sh "$$@"
+	$(Q)printf '  GET\t$@\n'
+	$(Q)PREBUILT_URL="$(PREBUILT_URL)" scripts/prebuilt/download-release-artifact.sh "$@"
 endef
 
-$(foreach artifact,$(PREBUILT_ARTIFACTS),$(eval $(call download_prebuilt_artifact,$(artifact))))
+$(PREBUILT_ARTIFACTS):
+	$(download_prebuilt_artifact)
+
+$(VIRGL_DATA):
+	$(download_prebuilt_artifact) || { \
+	    echo 'To build the VirGL disk locally, run make build-artifacts ARTIFACTS="test-tools --virgl"' >&2; \
+	    exit 1; \
+	}

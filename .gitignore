@@ -8,10 +8,12 @@ semu
 Image
 ext4.img
 test-tools.img
+test-tools-virgl.img
 rootfs.cpio
 Image.bz2
 rootfs.cpio.bz2
 test-tools.img.bz2
+test-tools-virgl.img.bz2
 prebuilt.sha1
 .stamps/
 .semu-buildroot.lock

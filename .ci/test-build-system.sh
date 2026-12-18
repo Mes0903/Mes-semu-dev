@@ -151,6 +151,10 @@ test_test_tools_recipe_selection() {
         "x11" \
         "duplicate test-tools recipe entries should collapse"
 
+    assert_eq "$(PREBUILT_TEST_TOOLS_RECIPE='virgl,virgl' \
+        prebuilt_test_tools_recipe_key)" \
+        "x11,virgl" "VirGL should imply X11"
+
     expect_failure "empty test-tools recipe" "$log" \
         env PREBUILT_TEST_TOOLS_RECIPE= bash -c \
         '. scripts/prebuilt/test-tools-recipe.sh; prebuilt_test_tools_recipe_key'
@@ -198,6 +202,11 @@ test_prebuilt_ci_helper_contract() {
         "x11 test-tools inputs"
     assert_not_contains "$inputs" "configs/meson-riscv-cross-file" \
         "x11 test-tools inputs"
+    assert_not_contains "$inputs" "configs/virgl.config" "x11 test-tools inputs"
+
+    inputs=$(PREBUILT_TEST_TOOLS_RECIPE=virgl prebuilt_class_inputs test-tools)
+    assert_contains "$inputs" "configs/x11.config" "VirGL test-tools inputs"
+    assert_contains "$inputs" "configs/virgl.config" "VirGL test-tools inputs"
 
     inputs=$(PREBUILT_TEST_TOOLS_RECIPE=directfb2 prebuilt_class_inputs test-tools)
     assert_not_contains "$inputs" "configs/x11.config" \
@@ -210,6 +219,64 @@ test_prebuilt_ci_helper_contract() {
     unique=$(printf '%s\n' "$inputs" | sed '/^$/d' | sort -u | wc -l | tr -d ' ')
     assert_eq "$total" "$unique" "prebuilt_inputs should be de-duplicated"
 }
+
+# Keep cleanup checks in a disposable checkout. An occupied lock stops a
+# source build even if the CLI accidentally accepts an unsafe output.
+test_virgl_output_selection() (
+    local tmp="$TEST_TMP/virgl"
+    local log="$TEST_TMP/virgl.log"
+    local virgl=buildroot/output-test-tools-virgl
+    local output
+    mkdir -p "$tmp/scripts" "$tmp/$virgl" "$tmp/home"
+    cp -R scripts/prebuilt scripts/build-artifacts.sh "$tmp/scripts/"
+    cd "$tmp"
+    unset BUILDROOT_TEST_TOOLS_OUTPUT
+    . scripts/prebuilt/artifact-recipes.sh
+
+    PREBUILT_TEST_TOOLS_RECIPE=x11 resolve_test_tools_output
+    assert_eq "$BUILDROOT_TEST_TOOLS_OUTPUT" "$PWD/buildroot/output-test-tools" "X11 output"
+    PREBUILT_TEST_TOOLS_RECIPE=directfb2 resolve_test_tools_output
+    assert_eq "$BUILDROOT_TEST_TOOLS_OUTPUT" "$PWD/buildroot/output-test-tools-directfb2" "DirectFB-only output"
+    cat "$REPO_ROOT"/configs/{x11,virgl}.config > "$virgl/.config"
+    PREBUILT_TEST_TOOLS_RECIPE=virgl resolve_test_tools_output
+    assert_eq "$BUILDROOT_TEST_TOOLS_OUTPUT" "$PWD/$virgl" "VirGL output"
+
+    export HOME="$PWD/home" BUILDROOT_LOCK_PATH="$PWD/lock"
+    touch test-tools.img test-tools-virgl.img "$BUILDROOT_LOCK_PATH"
+    expect_failure "X11 reusing VirGL output" "$log" \
+        env BUILDROOT_TEST_TOOLS_OUTPUT="$virgl" \
+        scripts/build-artifacts.sh test-tools --x11
+    assert_contains "$(cat "$log")" "incompatible with the x11 profile" "explicit X11 output"
+    cp "$REPO_ROOT/configs/x11.config" "$virgl/.config"
+    expect_failure "VirGL reusing X11 output" "$log" scripts/build-artifacts.sh test-tools --virgl
+    assert_contains "$(cat "$log")" "incompatible with the virgl profile" "automatic VirGL output"
+
+    expect_failure "DirectFB-only reusing X11 output" "$log" \
+        env BUILDROOT_TEST_TOOLS_OUTPUT="$PWD/$virgl" \
+        scripts/build-artifacts.sh test-tools --directfb2-test
+    assert_contains "$(cat "$log")" "incompatible with the default profile" "DirectFB-only output"
+
+    # A previous reconfiguration may have left the driver installed.
+    mkdir -p "$virgl/target/usr/lib/dri"
+    touch "$virgl/target/usr/lib/dri/virtio_gpu_dri.so"
+    expect_failure "X11 with stale driver" "$log" \
+        env BUILDROOT_TEST_TOOLS_OUTPUT="$virgl" scripts/build-artifacts.sh test-tools --x11
+    assert_contains "$(cat "$log")" "incompatible with the x11 profile" "stale VirGL driver"
+
+    ln -s .. buildroot/repo
+    for output in . .. buildroot buildroot/repo "$HOME"; do
+        expect_failure "unsafe cleanup" "$log" env BUILDROOT_TEST_TOOLS_OUTPUT="$output" \
+            scripts/build-artifacts.sh test-tools --virgl --full-rebuild
+        assert_contains "$(cat "$log")" "refusing to clean" "unsafe output $output"
+        [ -f test-tools.img ] || fail "unsafe cleanup removed an artifact"
+        [ -f test-tools-virgl.img ] || fail "unsafe cleanup removed the VirGL disk"
+    done
+
+    expect_failure "locked VirGL rebuild" "$log" \
+        scripts/build-artifacts.sh test-tools --virgl --clean-build
+    [ -f test-tools.img ] || fail "VirGL cleanup removed the ordinary disk"
+    [ ! -f test-tools-virgl.img ] || fail "VirGL cleanup left a stale disk"
+)
 
 # The recipe manifest is more useful than checking only the final SHA: when a
 # recipe key changes, the manifest should show exactly which selected input
@@ -274,8 +341,8 @@ test_make_download_rule_uses_make_expansion() {
     local log="$TEST_TMP/external-make.log"
 
     printf 'include mk/external.mk\n' > "$makefile"
-    expect_success "mk/external Image rule dry run" "$log" \
-        make -n -B -f "$makefile" Image \
+    expect_success "mk/external download rules dry run" "$log" \
+        make -n -B -f "$makefile" Image test-tools-virgl.img \
         PREBUILT_URL=https://example.invalid/prebuilt
 
     assert_contains "$(cat "$log")" \
@@ -283,6 +350,10 @@ test_make_download_rule_uses_make_expansion() {
         "mk/external download command"
     assert_not_contains "$(cat "$log")" '$(PREBUILT_URL)' \
         "mk/external download command"
+    assert_contains "$(cat "$log")" 'download-release-artifact.sh "test-tools-virgl.img"' \
+        "VirGL disk download"
+    assert_not_contains "$(cat "$log")" 'scripts/build-artifacts.sh' \
+        "VirGL disk must not trigger a source build"
 }
 
 # The Buildroot source lock is a symlink in the current design. Keep the ignore
@@ -669,6 +740,7 @@ test_lock_waiter_acquires_after_release() {
 
 run_test "artifact class contract" test_artifact_class_contract
 run_test "test-tools recipe selection" test_test_tools_recipe_selection
+run_test "VirGL output selection and cleanup" test_virgl_output_selection
 run_test "prebuilt CI helper contract" test_prebuilt_ci_helper_contract
 run_test "recipe manifest selected inputs" test_recipe_manifest_tracks_selected_inputs
 run_test "build-artifacts CLI validation" test_build_artifacts_cli_validation

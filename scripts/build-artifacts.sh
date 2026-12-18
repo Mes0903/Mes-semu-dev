@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 
-# build-artifacts.sh is the user-facing source-build entrypoint. Normal Make
-# flows such as `make check` do not call this script for missing guest artifacts;
-# they use mk/external.mk to download the rolling prebuilt release instead.
+# Explicit local source builds enter here. Missing guest artifacts in
+# normal Make targets use the download rules in mk/external.mk.
 # CI cache/stamp decisions live under .ci/prebuilt and are intentionally outside
 # this local CLI.
 set -euo pipefail
@@ -42,7 +41,7 @@ show_help() {
 
     prog=$(basename "$0")
     cat << HELP
-Usage: $prog <image|rootfs|test-tools|all>... [--x11] [--directfb2-test] [--no-ext4] [--clean-build] [--full-rebuild] [--help]
+Usage: $prog <image|rootfs|test-tools|all>... [--x11] [--virgl] [--directfb2-test] [--no-ext4] [--clean-build] [--full-rebuild] [--help]
 
 Targets:
   image             Build the Linux Image. This prepares the Buildroot
@@ -50,15 +49,18 @@ Targets:
                     test-tools.img as final outputs.
   rootfs            Build Buildroot rootfs.cpio and, unless --no-ext4 is
                     given, derive ext4.img from it.
-  test-tools        Build test-tools.img. By default this uses the canonical
-                    X11 + DirectFB2 test payload recipe.
-  all               Build image, rootfs, and canonical test-tools.
+  test-tools        Build the selected test disk (default: X11 + DirectFB2
+                    in test-tools.img).
+  all               Build image, rootfs, and test-tools.
 
 Options:
   --x11             Select the X11/C++ runtime recipe entry for test-tools. When
                     any test-tools recipe flag is given, only selected
                     entries are included.
   --directfb2-test  Select the DirectFB2 test payload recipe entry for test-tools.
+  --virgl           Select X11 with the Mesa VirGL guest driver for test-tools.
+                    Write test-tools-virgl.img using the separate
+                    buildroot/output-test-tools-virgl directory by default.
   --no-ext4         With rootfs, skip ext4.img generation and produce only
                     rootfs.cpio (matches the legacy ENABLE_EXTERNAL_ROOT=0 path).
   --clean-build     Remove selected raw artifact outputs and Buildroot
@@ -106,6 +108,9 @@ while [[ $# -gt 0 ]]; do
         --directfb2-test)
             add_test_tools_recipe_entry directfb2
             ;;
+        --virgl)
+            add_test_tools_recipe_entry virgl
+            ;;
         --no-ext4)
             NO_EXT4=1
             ;;
@@ -146,6 +151,10 @@ if [[ $BUILD_TEST_TOOLS -eq 1 ]]; then
         export PREBUILT_TEST_TOOLS_RECIPE=$TEST_TOOLS_RECIPE
     fi
     prebuilt_test_tools_recipe_key >/dev/null
+    resolve_test_tools_output "$((CLEAN_BUILD || FULL_REBUILD))"
+    if [[ $TEST_TOOLS_MODE == virgl ]]; then
+        TEST_TOOLS_IMAGE=test-tools-virgl.img
+    fi
 fi
 
 remove_existing_paths() {
@@ -193,7 +202,7 @@ remove_selected_artifact_outputs() {
     fi
 
     if [[ $BUILD_TEST_TOOLS -eq 1 ]]; then
-        append_class_outputs test-tools
+        outputs+=("$TEST_TOOLS_IMAGE")
     fi
 
     remove_existing_paths "selected raw artifact outputs" "${outputs[@]}"
@@ -208,7 +217,29 @@ derive_local_ext4_from_rootfs() {
     ASSERT ./scripts/rootfs_ext4.sh ./rootfs.cpio ./ext4.img
 }
 
+# Check physical paths before removing even the first artifact. An output
+# override may contain ".." or a symlink back to the checkout.
+check_buildroot_cleanup_target() {
+    local path=$1
+    local target repo
+
+    [[ -e $path ]] || return 0
+    target=$(CDPATH='' cd -P -- "$path" && pwd -P) || return 1
+    repo=$(pwd -P)
+    if [[ $target == / || "$repo/" == "$target/"* || $target -ef "${HOME:-/}" ||
+          $target -ef buildroot || $target -ef .git ]]; then
+        echo "Error: refusing to clean unsafe Buildroot output: $path" >&2
+        return 1
+    fi
+}
+
 if [[ $CLEAN_BUILD -eq 1 || $FULL_REBUILD -eq 1 ]]; then
+    if [[ $BUILD_TEST_TOOLS -eq 1 ]]; then
+        check_buildroot_cleanup_target "$BUILDROOT_TEST_TOOLS_OUTPUT"
+    fi
+    if [[ $FULL_REBUILD -eq 0 && ( $BUILD_LINUX -eq 1 || $BUILD_ROOTFS -eq 1 ) ]]; then
+        check_buildroot_cleanup_target "$BUILDROOT_DEFAULT_OUTPUT"
+    fi
     remove_selected_artifact_outputs
 fi
 
@@ -222,6 +253,8 @@ if [[ $FULL_REBUILD -eq 1 ]]; then
     fi
 
     if [[ $BUILD_TEST_TOOLS -eq 1 ]]; then
+        remove_existing_paths "test-tools Buildroot output for full rebuild" \
+            "$BUILDROOT_TEST_TOOLS_OUTPUT"
         remove_existing_paths "test-tools source/build trees for full rebuild" \
             DirectFB2 DirectFB-examples directfb extra_packages
     fi

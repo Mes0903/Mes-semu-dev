@@ -6,9 +6,16 @@ This document explains the build system and CI/CD pipeline in semu. The overall 
 
 The main difference between those contexts is who decides whether to use a release artifact or rebuild from source. The local path stays close to the original Make file-target model, where the developer explicitly decides when to rebuild from source. CI automatically compares the current checkout, the rolling release, and the workflow-local cache so that guest artifacts do not need to be rebuilt from scratch on every push.
 
-For local builds, Make treats `Image`, `rootfs.cpio`, and `test-tools.img` as regular file targets. When a Make target depends on one of those files, or when the user explicitly requests one of those filenames, Make downloads the corresponding `.bz2` from the rolling `prebuilt` release if the raw artifact is missing.
+For local builds, Make treats `Image`, `rootfs.cpio`, `test-tools.img`, and `test-tools-virgl.img` as regular file targets. Make requests the corresponding `.bz2` from the rolling `prebuilt` release when a required file is missing. If the release lacks the archive or verification fails, Make stops.
 
 By default, `make check` requires `Image` and `rootfs.cpio`, then derives the default `ext4.img` from `rootfs.cpio`. `test-tools.img` is obtained through `make test-tools.img` or through the source-build `test-tools` class.
+
+With `ENABLE_VIRGL=1`, `check` and `bench-login` select `test-tools-virgl.img`.
+If the release does not include the dedicated disk, run
+`make build-artifacts ARTIFACTS="test-tools --virgl"` and retry.
+Building the emulator alone
+does not fetch or build a guest. An explicit `DISKIMG_FILE` overrides
+the default. Use `ENABLE_EXTERNAL_ROOT=0 DISKIMG_FILE=` for an initramfs-only run.
 
 When a developer wants to rebuild from the current working tree, they explicitly run `make build-artifacts`, letting the build system decide which parts need to be rebuilt. Source builds use separate Buildroot output directories for the default rootfs and the test-tools rootfs, so files added for test-tools do not affect the default `rootfs.cpio` or `ext4.img`.
 
@@ -17,11 +24,10 @@ local developer
   │
   └─ make / make check
      │
-     └─ mk/external.mk
-        │
-        ├─ artifact exists        -> use existing local file
-        ├─ artifact missing       -> download and verify release .bz2
-        └─ explicit source build  -> make build-artifacts
+     ├─ artifact exists          -> use existing local file
+     ├─ missing release artifact -> download and verify release .bz2
+     │  └─ download fails        -> stop and report the error
+     └─ explicit source build    -> make build-artifacts
 ```
 
 In CI, `guest-artifact-build` first determines the guest artifact set required by the current checkout, then compares it with the rolling release. If the release already matches the current requirements, this job skips materialization, packaging, and upload, and later test jobs download artifacts directly from the release.
@@ -81,7 +87,7 @@ The files below are ordered roughly by the main call flow. Within the same layer
 The local source-build path starts from a Make target, then enters the user CLI and the shared recipes.
 
 - `Makefile`: provides local entry points such as `build-artifacts`, `check`, and `bench-login`, and includes `mk/external.mk`.
-- `mk/external.mk`: defines local raw artifact download targets for `Image`, `rootfs.cpio`, and `test-tools.img`.
+- `mk/external.mk` defines the download targets for the kernel, rootfs and both test disks.
 - `scripts/build-artifacts.sh`: user CLI called by `make build-artifacts`; it parses build classes, local flags, Buildroot cleanup policy, and the local `ext4.img` derived output.
 - `scripts/prebuilt/artifact-classes.sh`: shared source-build artifact contract; it defines class names and raw output filenames.
 - `scripts/prebuilt/artifact-recipes.sh`: shared source-build recipe library; it actually builds the Linux, Buildroot rootfs, and test-tools raw artifacts.
@@ -113,7 +119,7 @@ After the artifact decision is complete, test jobs obtain the environment and gu
 
 ## Local Build Path
 
-The local flow starts from Make file targets. When a developer runs `make`, the build produces the emulator binary and `minimal.dtb`. When they run `make check`, Make needs `Image`, `rootfs.cpio`, and, in the default external-rootfs mode, `ext4.img`. Make checks whether those files already exist. Existing files are reused; missing files are downloaded according to the rules in `mk/external.mk` from the rolling `prebuilt` release.
+The local flow starts from Make file targets. Running `make` produces the emulator binary and `minimal.dtb`. Running `make check` adds the kernel and the selected guest filesystem. The default VirGL disk needs virtio-blk and an external root. If the fakeroot probe disables external-root boot, Make stops before launching that disk to avoid booting an initramfs without the driver.
 
 The Makefile includes `mk/external.mk` before the artifact-consuming targets, making guest artifact names such as `KERNEL_DATA`, `INITRD_DATA`, and `TEST_TOOLS_DATA` regular file targets. `check` connects `KERNEL_DATA`, the boot-mode-dependent `INITRD_DEP`, and `DISKIMG_FILE` to the emulator launch arguments. The relationship can be simplified as follows:
 
@@ -132,17 +138,11 @@ check: $(BIN) minimal.dtb $(KERNEL_DATA) $(INITRD_DEP) $(DISKIMG_FILE) $(SHARED_
 
 The download rule in `mk/external.mk` is intentionally thin and only downloads missing files. After the download completes, the helper decompresses the archive into the raw artifact and removes the `.bz2`, so the workspace usually contains raw artifacts rather than compressed archives.
 
-This local download path verifies the release archive checksum against `prebuilt.sha1`, ensuring that the downloaded `.bz2` bytes match the release manifest before decompression. Local `make check` uses existing or downloaded raw artifacts. Therefore, when a developer changes a guest config or build recipe, they explicitly run `make build-artifacts` to test artifacts produced from the current source.
+This local download path verifies the release archive checksum against `prebuilt.sha1` before decompression. Local `make check` reuses an existing guest disk. After changing a guest config or build recipe, run `make build-artifacts` with the desired profile to refresh it.
 
-```make
-define download_prebuilt_artifact
-$(1):
-	$$(Q)printf '  GET\t$$@\n'
-	$$(Q)PREBUILT_URL="$$(PREBUILT_URL)" scripts/prebuilt/download-release-artifact.sh "$$@"
-endef
-
-$(foreach artifact,$(PREBUILT_ARTIFACTS),$(eval $(call download_prebuilt_artifact,$(artifact))))
-```
+Both the registered artifacts and the separate VirGL disk use the same
+download helper. The VirGL target also prints the manual build command
+if the helper fails. Adding this local target leaves the CI registry unchanged.
 
 `ext4.img` is produced differently. When the default external rootfs is enabled, `ext4.img` is a local derived file generated from `rootfs.cpio`. A fresh `make check` usually ensures that `Image` and `rootfs.cpio` exist first. If `ext4.img` is missing, it then runs `scripts/rootfs_ext4.sh rootfs.cpio ext4.img`. The rootfs helper exposes tool hooks so CI or developers can provide a coherent fakeroot-compatible toolchain without adding platform policy to the helper itself.
 
@@ -163,7 +163,7 @@ build-artifacts:
 	scripts/build-artifacts.sh $(ARTIFACTS)
 ```
 
-`build-artifacts.sh` first maps the user-supplied class to three internal boolean values. `image` builds the Linux kernel artifact, `rootfs` builds `rootfs.cpio` and the default `ext4.img`, `test-tools` builds the optional disk, and `all` enables all three classes. `--x11` and `--directfb2-test` are test-tools recipe entries. When the user provides a recipe flag explicitly, the script builds the selected entry.
+`build-artifacts.sh` first maps the user-supplied class to three internal boolean values. `image` builds the Linux kernel artifact, `rootfs` builds `rootfs.cpio` and the default `ext4.img`, `test-tools` builds the optional disk, and `all` enables all three classes. The default test-tools recipe includes X11 and DirectFB2. Explicit flags select the requested components. `--virgl` includes X11 and the Mesa VirGL guest driver.
 
 ```bash
 ...
@@ -177,14 +177,15 @@ case "$1" in
         BUILD_TEST_TOOLS=1
         ;;
     --x11)            add_test_tools_recipe_entry x11 ;;
+    --virgl)          add_test_tools_recipe_entry virgl ;;
     --directfb2-test) add_test_tools_recipe_entry directfb2 ;;
 esac
 ...
 ```
 
-Before the actual build, `--clean-build` and `--full-rebuild` process old outputs. Both options remove the selected raw artifact outputs so that a failed source build does not leave stale `Image`, `rootfs.cpio`, `ext4.img`, or `test-tools.img` in the workspace.
+Before the build, `--clean-build` and `--full-rebuild` remove the selected raw outputs. Cleaning the VirGL disk preserves `test-tools.img` and vice versa.
 
-`--clean-build` removes Buildroot output directories while preserving the `buildroot/` checkout and download cache. `--full-rebuild` removes external source/build trees so the next step reclones the pinned revisions.
+`--clean-build` removes Buildroot output directories while preserving the `buildroot/` checkout and download cache. `--full-rebuild` removes external source/build trees so the next step reclones the pinned revisions. For test-tools, **both options remove the selected output directory**, even when `BUILDROOT_TEST_TOOLS_OUTPUT` points outside the checkout. Use a dedicated build directory.
 
 ```bash
 ...
@@ -195,6 +196,10 @@ fi
 if [[ $FULL_REBUILD -eq 1 ]]; then
     ...
     remove_existing_paths "Buildroot source tree for full rebuild" buildroot
+    if [[ $BUILD_TEST_TOOLS -eq 1 ]]; then
+        remove_existing_paths "test-tools Buildroot output for full rebuild" \
+            "$BUILDROOT_TEST_TOOLS_OUTPUT"
+    fi
     remove_existing_paths "Linux source tree for full rebuild" linux
 elif [[ $CLEAN_BUILD -eq 1 ]]; then
     remove_existing_paths "default Buildroot output for clean build" \
@@ -208,15 +213,14 @@ fi
 The actual build logic is centralized in `scripts/prebuilt/artifact-recipes.sh`. This file is used by both the local CLI and the CI internal builder. It connects source trees, Buildroot outputs, and final raw artifacts. The default rootfs and test-tools rootfs use separate Buildroot outputs so that test-tools recipe changes remain isolated from the default rootfs.
 
 ```bash
-BUILDROOT_DEFAULT_OUTPUT=${BUILDROOT_DEFAULT_OUTPUT:-buildroot/output-default}
-BUILDROOT_TEST_TOOLS_OUTPUT=${BUILDROOT_TEST_TOOLS_OUTPUT:-buildroot/output-test-tools}
+# Output directories are absolute by the time make changes directories.
 
 buildroot_make() {
     local output_dir=$1
     shift
 
     ASSERT mkdir -p "$output_dir"
-    ASSERT make -C buildroot O="$PWD/$output_dir" "$@"
+    ASSERT make -C buildroot O="$output_dir" "$@"
 }
 ```
 
@@ -257,44 +261,34 @@ derive_local_ext4_from_rootfs() {
 }
 ```
 
-When building test-tools, the recipe uses `buildroot/output-test-tools`. If the recipe includes `x11`, the Buildroot config is layered with `configs/x11.config`, and the C++ runtime needed at runtime is added to the `test-tools.img` overlay.
+Each Buildroot profile uses its own output directory. The default test-tools
+recipe combines X11 with DirectFB2. Adding DirectFB2 to an X11 or VirGL
+build changes only the final overlay.
 
-If the recipe includes `directfb2`, `do_extra_packages` first installs DirectFB2 and DirectFB examples into `directfb/`, copies them into `extra_packages/`, and finally overlays `extra_packages/` into `test-tools.img`. X11 and DirectFB2 payloads enter the test-tools output, while the default `rootfs.cpio` and `ext4.img` keep using the default rootfs recipe.
+| `make build-artifacts` argument | Buildroot output | DirectFB2 overlay |
+| --- | --- | --- |
+| `ARTIFACTS=test-tools` | `buildroot/output-test-tools` | Yes |
+| `ARTIFACTS="test-tools --x11"` | `buildroot/output-test-tools` | No |
+| `ARTIFACTS="test-tools --directfb2-test"` | `buildroot/output-test-tools-directfb2` | Yes |
+| `ARTIFACTS="test-tools --virgl"` | `buildroot/output-test-tools-virgl` | No |
+| `ARTIFACTS="test-tools --virgl --directfb2-test"` | `buildroot/output-test-tools-virgl` | Yes |
 
-```bash
-do_test_tools_unlocked() {
-    local buildroot_mode
-    local buildroot_output=$BUILDROOT_TEST_TOOLS_OUTPUT
-    local test_tools_rootfs
+Local recipes containing `virgl` write `test-tools-virgl.img`. The other
+recipes write `test-tools.img`. With `ENABLE_VIRGL=1`, `make build-artifacts`
+defaults to the VirGL recipe for the test disk. Explicit recipe flags
+override `PREBUILT_TEST_TOOLS_RECIPE`, which overrides this Make default.
+The CI builder always uses the registered output name `test-tools.img`.
 
-    configure_test_tools_recipe_flags
+`BUILDROOT_TEST_TOOLS_OUTPUT` accepts an absolute path or a path relative to
+the repository root. Buildroot can retain installed files after a package is
+disabled. The recipe checks the existing configuration and looks for stale
+Xorg and VirGL files. For an incompatible output, choose another directory
+or use `--clean-build` to replace its contents.
 
-    if [[ $BUILD_X11 -eq 1 ]]; then
-        buildroot_mode=x11
-    else
-        buildroot_mode=default
-    fi
-    build_buildroot_rootfs "$buildroot_mode" "$buildroot_output"
-    test_tools_rootfs=./$buildroot_output/images/rootfs.cpio
-
-    if [[ $BUILD_DIRECTFB_TEST -eq 1 ]]; then
-        do_extra_packages "$buildroot_output"
-        if [[ $BUILD_X11 -eq 1 ]]; then
-            stage_cxx_runtime "$buildroot_output"
-        fi
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB" ./extra_packages
-    elif [[ $BUILD_X11 -eq 1 ]]; then
-        ASSERT rm -rf extra_packages
-        stage_cxx_runtime "$buildroot_output"
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB" ./extra_packages
-    else
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB"
-    fi
-}
-```
+The X11 and VirGL profiles enable the C++ runtime for glmark2. When the
+target already has `libstdc++.so.6`, the image uses that copy. Older builds
+that lack it get the toolchain library through the overlay. Only recipes
+that request DirectFB2 add its binaries, examples and `/root/local-env.sh`.
 
 ## CI Artifact Contract
 

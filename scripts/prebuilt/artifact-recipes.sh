@@ -44,8 +44,68 @@ else
 fi
 PARALLEL="-j$build_jobs"
 
-BUILDROOT_DEFAULT_OUTPUT=${BUILDROOT_DEFAULT_OUTPUT:-buildroot/output-default}
-BUILDROOT_TEST_TOOLS_OUTPUT=${BUILDROOT_TEST_TOOLS_OUTPUT:-buildroot/output-test-tools}
+# Both callers start in the repository root. Resolve each output once, before
+# make -C and the DirectFB build change the working directory.
+buildroot_output_path() {
+    case "$1" in
+        /*) printf '%s\n' "$1" ;;
+        *) printf '%s/%s\n' "$PWD" "$1" ;;
+    esac
+}
+
+BUILDROOT_DEFAULT_OUTPUT=$(buildroot_output_path "${BUILDROOT_DEFAULT_OUTPUT:-buildroot/output-default}")
+BUILDROOT_TEST_TOOLS_OUTPUT_EXPLICIT=${BUILDROOT_TEST_TOOLS_OUTPUT:+1}
+# CI always publishes the registered filename. The local CLI can select
+# a separate disk for a recipe unavailable in the rolling release.
+TEST_TOOLS_IMAGE=$(source_artifact_class_outputs test-tools)
+
+# Buildroot does not uninstall packages when a profile disables them.
+# Check both the configuration and any files left by an earlier build.
+check_buildroot_profile() {
+    local mode=$1 output=$2
+    local have=default
+
+    [[ -f $output/.config || -d $output/target ]] || return 0
+    if [[ -f $output/.config ]]; then
+        if grep -qx 'BR2_PACKAGE_MESA3D_GALLIUM_DRIVER_VIRGL=y' "$output/.config"; then
+            have=virgl
+        elif grep -qx 'BR2_PACKAGE_XORG7=y' "$output/.config"; then
+            have=x11
+        fi
+    fi
+
+    if [[ $mode != "$have" ||
+          ( $mode != virgl && -e $output/target/usr/lib/dri/virtio_gpu_dri.so ) ||
+          ( $mode == default && -e $output/target/usr/bin/Xorg ) ]]; then
+        echo "Error: $output is incompatible with the $mode profile. Use a separate output or --clean-build." >&2
+        return 1
+    fi
+}
+
+# DirectFB is an overlay, so X11 with and without DirectFB can share a
+# Buildroot tree. DirectFB alone uses the base configuration.
+resolve_test_tools_output() {
+    local allow_clean=${1:-0}
+    local output=buildroot/output-test-tools
+
+    prebuilt_test_tools_recipe_key >/dev/null || return 1
+    if prebuilt_test_tools_recipe_includes virgl; then
+        TEST_TOOLS_MODE=virgl
+        output+=-virgl
+    elif prebuilt_test_tools_recipe_includes x11; then
+        TEST_TOOLS_MODE=x11
+    else
+        TEST_TOOLS_MODE=default
+        output+=-directfb2
+    fi
+    if [[ -n $BUILDROOT_TEST_TOOLS_OUTPUT_EXPLICIT ]]; then
+        output=$BUILDROOT_TEST_TOOLS_OUTPUT
+    fi
+    BUILDROOT_TEST_TOOLS_OUTPUT=$(buildroot_output_path "$output")
+    if [[ $allow_clean -eq 0 ]]; then
+        check_buildroot_profile "$TEST_TOOLS_MODE" "$BUILDROOT_TEST_TOOLS_OUTPUT"
+    fi
+}
 
 # buildroot/ is shared mutable state: checkout, config, host toolchain, and
 # rootfs output all live there. Serialize separate shell processes that might
@@ -230,8 +290,12 @@ checkout_repo_rev() {
     local rev=$3
 
     if [ ! -d "$dir/.git" ]; then
+        # Leave existing directories alone unless --full-rebuild selected them.
+        if [[ -e $dir || -L $dir ]]; then
+            echo "Error: refusing to replace existing $dir without a Git checkout" >&2
+            return 1
+        fi
         echo "Cloning $dir..."
-        rm -rf "$dir"
         ASSERT git init "$dir"
         pushd "$dir"
         ASSERT git remote add origin "$repo"
@@ -280,11 +344,11 @@ buildroot_make() {
     shift
 
     ASSERT mkdir -p "$output_dir"
-    ASSERT make -C buildroot O="$PWD/$output_dir" "$@"
+    ASSERT make -C buildroot O="$output_dir" "$@"
 }
 
-# The default mode copies the base config; the x11 mode overlays the X11
-# fragment used by test-tools variants. Keep default rootfs and test-tools in
+# The default mode copies the base config; X11 test-tools variants overlay the
+# X11 fragment and then the optional VirGL override. Keep rootfs and test-tools in
 # separate Buildroot output directories so `all` can build default ext4.img
 # before the larger test-tools profile without contaminating the next run.
 configure_buildroot() {
@@ -293,11 +357,19 @@ configure_buildroot() {
     local buildroot_config=configs/buildroot.config
     local x11_config=configs/x11.config
     local merge_tool=buildroot/support/kconfig/merge_config.sh
+    local -a fragments=("$buildroot_config" "$x11_config")
 
+    # The test-tools path already checks its output during selection.
+    if [[ $mode == default ]]; then
+        check_buildroot_profile "$mode" "$output_dir"
+    fi
     ASSERT mkdir -p "$output_dir"
-    if [[ "$mode" == "x11" ]]; then
-        echo "Preparing Buildroot config with X11 fragment..."
-        ASSERT "$merge_tool" -m -r -O "$output_dir" "$buildroot_config" "$x11_config"
+    if [[ "$mode" == "x11" || "$mode" == "virgl" ]]; then
+        if [[ "$mode" == "virgl" ]]; then
+            fragments+=(configs/virgl.config)
+        fi
+        echo "Preparing Buildroot config with $mode fragment..."
+        ASSERT "$merge_tool" -m -r -O "$output_dir" "${fragments[@]}"
     else
         echo "Preparing default Buildroot config..."
         ASSERT cp -f "$buildroot_config" "$output_dir/.config"
@@ -328,7 +400,7 @@ do_linux_unlocked() {
 
     ASSERT cp -f configs/linux.config linux/.config
 
-    export PATH="$PWD/$buildroot_output/host/bin:$PATH"
+    export PATH="$buildroot_output/host/bin:$PATH"
     export CROSS_COMPILE=riscv32-buildroot-linux-gnu-
     export ARCH=riscv
     pushd linux
@@ -355,7 +427,7 @@ build_buildroot_rootfs() {
     # directory, so keep the environment clean before invoking make.
     unset LD_LIBRARY_PATH
     buildroot_make "$buildroot_output" olddefconfig
-    if [[ "$mode" == "x11" && \
+    if [[ ( "$mode" == "x11" || "$mode" == "virgl" ) && \
           ! -x "$buildroot_output/host/bin/riscv32-buildroot-linux-gnu-g++" ]]; then
         echo "Rebuilding Buildroot final GCC with C++ support..."
         buildroot_make "$buildroot_output" host-gcc-final-dirclean
@@ -381,14 +453,16 @@ do_rootfs() {
 # link against it, and directfb/ so rootfs_ext4.sh can overlay runtime payloads.
 do_directfb() {
     local buildroot_output=$1
+    local escaped_output
+    escaped_output=$(printf '%s\n' "$buildroot_output" | sed 's/[#&\\]/\\&/g')
 
-    export BUILDROOT_OUT=$PWD/$buildroot_output
+    export BUILDROOT_OUT=$buildroot_output
     export DIRECTFB_STAGE=$PWD/directfb
     ASSERT mkdir -p directfb
 
     checkout_repo_rev DirectFB2 "$DIRECTFB2_REPO" "$DIRECTFB2_REV"
     pushd DirectFB2
-    sed "s#@BUILDROOT_OUTPUT@#$buildroot_output#g" \
+    sed "s#@BUILDROOT_OUTPUT@#$escaped_output#g" \
         ../configs/meson-riscv-cross-file > meson-riscv-cross-file
     meson_setup_or_reconfigure build/riscv -Ddrmkms=true --cross-file \
         meson-riscv-cross-file
@@ -400,7 +474,7 @@ do_directfb() {
     checkout_repo_rev DirectFB-examples "$DIRECTFB_EXAMPLES_REPO" \
         "$DIRECTFB_EXAMPLES_REV"
     pushd DirectFB-examples/
-    sed "s#@BUILDROOT_OUTPUT@#$buildroot_output#g" \
+    sed "s#@BUILDROOT_OUTPUT@#$escaped_output#g" \
         ../configs/meson-riscv-cross-file > meson-riscv-cross-file
     meson_setup_or_reconfigure build/riscv --cross-file meson-riscv-cross-file
     ASSERT meson compile -C build/riscv
@@ -413,7 +487,7 @@ do_directfb() {
 do_extra_packages() {
     local buildroot_output=$1
 
-    export PATH="$PWD/$buildroot_output/host/bin:$PATH"
+    export PATH="$buildroot_output/host/bin:$PATH"
     export CROSS_COMPILE=riscv32-buildroot-linux-gnu-
 
     ASSERT rm -rf directfb extra_packages
@@ -453,53 +527,31 @@ stage_cxx_runtime() {
         "$libstdcpp_real" extra_packages/lib/
 }
 
-# Translate the normalized test-tools recipe into build decisions. x11 selects
-# the Buildroot profile; directfb2 adds the DirectFB2 test payload.
-configure_test_tools_recipe_flags() {
-    BUILD_X11=0
-    BUILD_DIRECTFB_TEST=0
-
-    if prebuilt_test_tools_recipe_includes x11; then
-        BUILD_X11=1
-    fi
-    if prebuilt_test_tools_recipe_includes directfb2; then
-        BUILD_DIRECTFB_TEST=1
-    fi
-}
-
-# Build test-tools.img from a Buildroot rootfs plus optional overlays. The
-# recipe can be x11-only, directfb2-only, or the canonical x11,directfb2 set.
 do_test_tools_unlocked() {
-    local buildroot_mode
-    local buildroot_output=$BUILDROOT_TEST_TOOLS_OUTPUT
-    local test_tools_rootfs
+    local output overlay=
 
-    configure_test_tools_recipe_flags
+    resolve_test_tools_output
+    output=$BUILDROOT_TEST_TOOLS_OUTPUT
+    build_buildroot_rootfs "$TEST_TOOLS_MODE" "$output"
 
-    if [[ $BUILD_X11 -eq 1 ]]; then
-        buildroot_mode=x11
-    else
-        buildroot_mode=default
+    if prebuilt_test_tools_recipe_includes directfb2; then
+        do_extra_packages "$output"
+        overlay=./extra_packages
     fi
-    build_buildroot_rootfs "$buildroot_mode" "$buildroot_output"
-    test_tools_rootfs=./$buildroot_output/images/rootfs.cpio
 
-    if [[ $BUILD_DIRECTFB_TEST -eq 1 ]]; then
-        do_extra_packages "$buildroot_output"
-        if [[ $BUILD_X11 -eq 1 ]]; then
-            stage_cxx_runtime "$buildroot_output"
+    # Current X11 profiles install libstdc++ in /usr/lib. Older output
+    # trees may still need the toolchain copy for glmark2.
+    if [[ $TEST_TOOLS_MODE != default &&
+          ! -f $output/target/usr/lib/libstdc++.so.6 &&
+          ! -f $output/target/lib/libstdc++.so.6 ]]; then
+        if [[ -z $overlay ]]; then
+            ASSERT rm -rf extra_packages
+            overlay=./extra_packages
         fi
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB" ./extra_packages
-    elif [[ $BUILD_X11 -eq 1 ]]; then
-        ASSERT rm -rf extra_packages
-        stage_cxx_runtime "$buildroot_output"
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB" ./extra_packages
-    else
-        ASSERT ./scripts/rootfs_ext4.sh "$test_tools_rootfs" ./test-tools.img \
-            "$TEST_TOOLS_SIZE_MB"
+        stage_cxx_runtime "$output"
     fi
+    ASSERT ./scripts/rootfs_ext4.sh "$output/images/rootfs.cpio" \
+        "./$TEST_TOOLS_IMAGE" "$TEST_TOOLS_SIZE_MB" "$overlay"
 }
 
 do_test_tools() {

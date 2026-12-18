@@ -76,7 +76,7 @@ and `ext4.img`, and boots `semu` headlessly with an equivalent command line:
 $ ./semu -k Image -c 1 -b minimal.dtb -H -d ext4.img
 ```
 
-If `ENABLE_EXTERNAL_ROOT=0` is used, `make check` adds the legacy
+Without VirGL, `ENABLE_EXTERNAL_ROOT=0` makes `make check` add the legacy
 initramfs payload with `-i rootfs.cpio`. The default disk remains `ext4.img`;
 set `DISKIMG_FILE=` when you want to boot the initramfs path without `-d ext4.img`.
 
@@ -107,8 +107,9 @@ $ make check HEADLESS=0
 $ make check HEADLESS=0 DISKIMG_FILE=test-tools.img
 ```
 
-The default disk is `ext4.img`. `test-tools.img` is an optional replacement disk
-image for tests that need larger third-party tools, such as DirectFB2. Press
+The default disk is `ext4.img` for a regular build and `test-tools-virgl.img`
+with [VirGL enabled](#virgl-3d-acceleration). Use `test-tools.img` for tests
+that need larger third-party tools, such as DirectFB2. Press
 `Ctrl+Alt+G` to release the mouse cursor from the SDL window.
 
 Log in as `root`, source the test-tools image environment, and run one of
@@ -133,6 +134,28 @@ or later, SDL2, libepoxy, and virglrenderer 1.2.0 or later. Install their
 development packages and `pkg-config`. Even a headless VirGL run needs a
 working OpenGL context.
 
+Run the following command to start the X11 guest with an SDL window.
+
+```shell
+$ make check ENABLE_VIRGL=1 HEADLESS=0
+```
+
+With `ENABLE_VIRGL=1`, `check` and `bench-login` boot `test-tools-virgl.img`.
+Make reuses an existing disk. If the disk is missing, Make tries to
+download it from the prebuilt release and stops if the download or
+verification fails. If the release lacks the VirGL disk,
+[build it explicitly](#build-guest-artifacts-from-source) and retry.
+
+```shell
+$ make build-artifacts ARTIFACTS="test-tools --virgl"
+$ make check ENABLE_VIRGL=1 HEADLESS=0
+```
+
+Keep `ENABLE_VIRGL=1` on subsequent runs. The default guest requires a
+working fakeroot and the default SDL, virtio-gpu, virtio-blk and external
+root settings. An explicit `DISKIMG_FILE` takes precedence. The rolling
+`test-tools.img` lacks the Mesa VirGL driver and can fall back to softpipe.
+
 Log in as `root` on the guest serial console. Check the renderer and run
 one graphics application at a time.
 
@@ -155,9 +178,8 @@ Press Ctrl+C in the serial console to stop a running example.
 
 * `linux-image` is the path to the Linux kernel `Image`.
 * `dtb-file` is optional, as it specifies the user-specified device tree blob.
-* `disk-image` is the ext4 image exposed as `/dev/vda` to the guest. The
-  default boot path mounts this as the root filesystem; `make` builds it
-  from `rootfs.cpio` via `scripts/rootfs_ext4.sh`.
+* `disk-image` is the ext4 image exposed as `/dev/vda` to the guest.
+  The default boot path mounts this as the root filesystem.
 * `shared-directory` is optional, as it specifies the path of a directory on the host that
   will be shared with the guest operating system through virtio-fs, enabling file access
   from the guest via a virtual filesystem mount.
@@ -184,10 +206,12 @@ should not inflate `rootfs.cpio` or the default `ext4.img`. Use
 `make test-tools.img` to download the rolling prebuilt disk, or
 `make build-artifacts ARTIFACTS=test-tools` to rebuild it locally from source.
 
-If `fakeroot` or the selected rootfs toolchain cannot run under fakeroot,
-the build falls back to the legacy initramfs path (`-i rootfs.cpio`)
-automatically and prints a one-line warning. To force the legacy path
-explicitly:
+If the fakeroot probe fails, regular builds fall back to the legacy
+initramfs path (`-i rootfs.cpio`) and print a warning. Launching the
+default VirGL guest stops with an error because that initramfs lacks
+the guest driver. To boot only the initramfs with a VirGL host, use
+`make check ENABLE_VIRGL=1 ENABLE_EXTERNAL_ROOT=0 DISKIMG_FILE=`.
+For a regular build, these commands select the legacy path.
 
 ```shell
 $ make ENABLE_EXTERNAL_ROOT=0
@@ -263,11 +287,11 @@ $ make build-artifacts ARTIFACTS="all --full-rebuild"
 pass class targets and class-specific flags through `ARTIFACTS` so
 the script remains the single local artifact-build CLI.
 
-Local `make` treats `Image`, `rootfs.cpio`, and `test-tools.img` as ordinary
-file targets. If one is missing, Make downloads it from the rolling prebuilt
-release; if one already exists, Make will use it. These local downloads verify
-the release archive checksum recorded in `prebuilt.sha1`, but they are not
-checked against the current working tree or CI recipe keys.
+Local `make` treats `Image`, `rootfs.cpio`, `test-tools.img`, and
+`test-tools-virgl.img` as ordinary file targets. It reuses existing files
+and requests missing ones from the rolling prebuilt release. Downloads
+are checked against the archive checksum in `prebuilt.sha1`. Local Make
+does not compare CI recipe keys or start a source build on failure.
 
 Run `make build-artifacts` explicitly after changing guest configs when you want the
 build system to update those artifacts from source. CI prebuilt cache and
@@ -290,9 +314,9 @@ image             Build the Linux Image. This prepares the Buildroot
                   test-tools.img as final outputs.
 rootfs            Build Buildroot rootfs.cpio and, unless --no-ext4 is
                   given, derive ext4.img from it.
-test-tools        Build test-tools.img. By default this uses the canonical
-                  X11 + DirectFB2 test payload recipe.
-all               Build image, rootfs, and canonical test-tools.
+test-tools        Build the selected test disk. Make defaults to X11 + DirectFB2
+                  in test-tools.img or X11 + VirGL with ENABLE_VIRGL=1.
+all               Build image, rootfs, and test-tools.
 ```
 
 Options:
@@ -301,6 +325,7 @@ Options:
 --x11             Select the X11/C++ runtime recipe entry for test-tools. When
                   any test-tools recipe flag is given, only selected
                   entries are included.
+--virgl           Build test-tools-virgl.img with X11 and Mesa's VirGL driver.
 --directfb2-test  Select the DirectFB2 test payload recipe entry for test-tools.
 --no-ext4         With rootfs, skip ext4.img generation and produce only
                   rootfs.cpio (matches the legacy ENABLE_EXTERNAL_ROOT=0 path).
@@ -313,14 +338,14 @@ Options:
 --help            Show this message.
 ```
 
-`test-tools.img` is the shared optional disk for test payloads selected by
-recipe entries that should not live in the default `rootfs.cpio` or
-`ext4.img`. This keeps the default guest image small while still allowing
-larger tools to be collected in one place.
+The two local test disks keep optional packages out of the default
+`rootfs.cpio` and `ext4.img`. Explicit recipe flags take precedence over
+the Make default. A VirGL build adds DirectFB2 only with `--directfb2-test`
+alongside `--virgl`.
 
 The selected test-tools recipe is part of the CI `test-tools.img` recipe key, so
 workflow caches and release artifacts distinguish the canonical `x11,directfb2`
-image from `x11` or `directfb2` local variants.
+image from local variants such as `x11`, `x11,virgl`, or `directfb2`.
 
 To add a new test tool, extend the test-tools build path in
 `scripts/prebuilt/artifact-recipes.sh` so the tool is staged into

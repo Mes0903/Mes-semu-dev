@@ -8,11 +8,11 @@
     python = '/usr/bin/python3'
 
 [properties]
-    pkg_config_libdir = ['@GLOBAL_SOURCE_ROOT@' / '../@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/local/lib/pkgconfig',
-                         '@GLOBAL_SOURCE_ROOT@' / '../@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/share/pkgconfig/',
-                         '@GLOBAL_SOURCE_ROOT@' / '../@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/lib/pkgconfig/'
+    pkg_config_libdir = ['@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/local/lib/pkgconfig',
+                         '@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/share/pkgconfig/',
+                         '@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot/usr/lib/pkgconfig/'
                         ]
-    sys_root = '@GLOBAL_SOURCE_ROOT@' / '../@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot'
+    sys_root = '@BUILDROOT_OUTPUT@/host/riscv32-buildroot-linux-gnu/sysroot'
 
 [host_machine]
     system = 'linux'

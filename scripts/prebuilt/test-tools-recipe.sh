@@ -10,6 +10,7 @@ prebuilt_test_tools_recipe_entries() {
     local item
     local want_x11=false
     local want_directfb2=false
+    local want_virgl=false
 
     if [ -z "$raw" ]; then
         printf "%s\n" x11 directfb2
@@ -19,7 +20,7 @@ prebuilt_test_tools_recipe_entries() {
     recipe=${recipe//,/ }
     if [ -z "${recipe// /}" ]; then
         echo "[!] Empty test-tools recipe" >&2
-        echo "[!] Expected recipe entries: x11, directfb2" >&2
+        echo "[!] Expected recipe entries: x11, directfb2, virgl" >&2
         return 1
     fi
 
@@ -31,9 +32,13 @@ prebuilt_test_tools_recipe_entries() {
             directfb2)
                 want_directfb2=true
                 ;;
+            virgl)
+                want_x11=true
+                want_virgl=true
+                ;;
             *)
                 echo "[!] Unknown test-tools recipe entry: $item" >&2
-                echo "[!] Expected recipe entries: x11, directfb2" >&2
+                echo "[!] Expected recipe entries: x11, directfb2, virgl" >&2
                 return 1
                 ;;
         esac
@@ -44,6 +49,9 @@ prebuilt_test_tools_recipe_entries() {
     fi
     if [ "$want_directfb2" = true ]; then
         printf "%s\n" directfb2
+    fi
+    if [ "$want_virgl" = true ]; then
+        printf "%s\n" virgl
     fi
 }
 

@@ -56,6 +56,9 @@ prebuilt_class_inputs() {
             if prebuilt_test_tools_recipe_includes x11; then
                 printf '%s\n' configs/x11.config
             fi
+            if prebuilt_test_tools_recipe_includes virgl; then
+                printf '%s\n' configs/virgl.config
+            fi
             if prebuilt_test_tools_recipe_includes directfb2; then
                 printf '%s\n' \
                     configs/meson-riscv-cross-file \

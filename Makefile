@@ -44,11 +44,9 @@ ifeq ($(call has, EXTERNAL_ROOT), 1)
     ENABLE_VIRTIOBLK := 1
 endif
 $(call set-feature, VIRTIOBLK)
-DISKIMG_FILE :=
 MKFS_EXT4 ?= mkfs.ext4
 ifeq ($(call has, VIRTIOBLK), 1)
     OBJS_EXTRA += virtio-blk.o
-    DISKIMG_FILE := ext4.img
     MKFS_EXT4 := $(shell which $(MKFS_EXT4))
     ifndef MKFS_EXT4
 	MKFS_EXT4 := $(shell which $$(brew --prefix e2fsprogs)/sbin/mkfs.ext4)
@@ -371,6 +369,22 @@ FORCE:
 # Rules for downloading prebuilt guest artifacts
 include mk/external.mk
 
+# The rolling test-tools image lacks Mesa's VirGL driver. Keep a separate
+# local disk and let an explicit DISKIMG_FILE override the selection.
+ifeq ($(call has, VIRGL),1)
+    build-artifacts: export PREBUILT_TEST_TOOLS_RECIPE ?= virgl
+    ifneq ($(filter check bench-login,$(MAKECMDGOALS)),)
+        ifneq ($(origin DISKIMG_FILE),undefined)
+            $(warning DISKIMG_FILE overrides the VirGL guest. Check that your guest has the Mesa VirGL driver)
+        else ifneq ($(call has, EXTERNAL_ROOT) $(call has, VIRTIOBLK),1 1)
+            $(error The VirGL guest requires ENABLE_EXTERNAL_ROOT=1, working fakeroot and ENABLE_VIRTIOBLK=1)
+        endif
+    endif
+    DISKIMG_FILE ?= $(VIRGL_DATA)
+else ifeq ($(call has, VIRTIOBLK),1)
+    DISKIMG_FILE ?= ext4.img
+endif
+
 ifeq ($(call has, EXTERNAL_ROOT), 1)
 ext4.img: $(INITRD_DATA) scripts/rootfs_ext4.sh
 	$(Q)MKFS_EXT4="$(MKFS_EXT4)" ROOTFS_CPIO="$(ROOTFS_CPIO)" \
@@ -433,8 +447,8 @@ distclean: clean
 	$(Q)$(RM) riscv-harts.dtsi
 	$(Q)$(RM) minimal.dtb
 	$(Q)$(RM) Image rootfs.cpio prebuilt.sha1
-	$(Q)$(RM) Image.bz2 rootfs.cpio.bz2 test-tools.img.bz2
-	$(Q)$(RM) ext4.img test-tools.img
+	$(Q)$(RM) Image.bz2 rootfs.cpio.bz2 test-tools.img.bz2 $(VIRGL_DATA).bz2
+	$(Q)$(RM) ext4.img test-tools.img $(VIRGL_DATA)
 	$(Q)$(RM) -r $(SOURCE_BUILD_DIRS)
 	$(Q)$(RM) -r $(STAMP_DIR)
 	$(Q)$(RM) -r .semu-buildroot.lock
