@@ -31,3 +31,6 @@ extra_packages/
 # DirectFB build
 DirectFB2/
 DirectFB-examples/
+
+# Native graphics tests
+/tests/vgpu/build/

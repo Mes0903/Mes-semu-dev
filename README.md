@@ -144,6 +144,9 @@ or later, SDL2, libepoxy, and virglrenderer 1.2.0 or later. Install their
 development packages and `pkg-config`. Even a headless VirGL run needs a
 working OpenGL context.
 
+Run the Linux host checks with `make -C tests/vgpu check`. They use SDL
+offscreen and Mesa software rendering and need no guest image.
+
 Run the following command to start the X11 guest with an SDL window.
 
 ```shell

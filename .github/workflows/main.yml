@@ -18,6 +18,23 @@ env:
   PREBUILT_URL: https://github.com/${{ github.repository }}/releases/download/prebuilt
 
 jobs:
+  vgpu-native:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 15
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+    - name: Install VirGL and software GL
+      run: |
+        apt-get update
+        apt-get install -y --no-install-recommends build-essential ca-certificates git \
+          pkg-config libsdl2-dev libepoxy-dev libvirglrenderer-dev libegl-mesa0 \
+          libgl1 libgl1-mesa-dri
+    - uses: actions/checkout@v6
+    - name: Test vGPU with software GL
+      run: make -C tests/vgpu -j2 check
+
   # Resolve guest artifacts through the CI prebuilt layer. GitHub cache and
   # workflow artifacts are transport mechanisms; local Make builds do not use
   # the resolver/materializer path.
