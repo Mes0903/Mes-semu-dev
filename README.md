@@ -19,10 +19,11 @@ A minimalist RISC-V system emulator capable of running Linux the kernel and corr
             - For instance, the following buffer/period size settings on `aplay` has been tested
               with broken and stutter effects yet complete with no any errors: `aplay --buffer-size=32768 --period-size=4096 /usr/share/sounds/alsa/Front_Center.wav`.
     - virtio-input exposes SDL-backed keyboard and mouse devices to the guest.
-    - virtio-gpu exposes a minimal 2D DRM/KMS device to the guest. Linux can
-      bind the `virtio_gpu` driver and create `/dev/dri/card0`.
-      - Only 2D scanout is currently supported; 3D, virgl, and blob resources
-        are not implemented yet.
+    - virtio-gpu provides 2D scanout by default. Linux can bind the
+      `virtio_gpu` driver and create `/dev/dri/card0`.
+      - On Linux hosts, [VirGL](#virgl-3d-acceleration) optionally runs guest
+        OpenGL commands through the host OpenGL driver. Blob resources
+        remain unsupported.
     - Press Ctrl+Alt+G to release the mouse cursor from the SDL window.
 
 ## Prerequisites
@@ -125,6 +126,27 @@ project and can be listed in the guest with:
 # ls /usr/local/bin/df_*
 ```
 
+### VirGL 3D acceleration
+
+The optional VirGL backend requires a Linux host with desktop OpenGL 3.3
+or later, SDL2, libepoxy, and virglrenderer 1.2.0 or later. Install their
+development packages and `pkg-config`. Even a headless VirGL run needs a
+working OpenGL context.
+
+Log in as `root` on the guest serial console. Check the renderer and run
+one graphics application at a time.
+
+```sh
+# export DISPLAY=:0
+# glxinfo -B
+# glxgears
+# glmark2 -s 800x600
+```
+
+The guest OpenGL renderer string should contain `virgl`. Check the host
+driver as well, since VirGL can run on a software OpenGL implementation.
+Press Ctrl+C in the serial console to stop a running example.
+
 ## Usage
 
 ```shell
@@ -139,7 +161,8 @@ project and can be listed in the guest with:
 * `shared-directory` is optional, as it specifies the path of a directory on the host that
   will be shared with the guest operating system through virtio-fs, enabling file access
   from the guest via a virtual filesystem mount.
-* `-H` (or `--headless`) skips SDL window creation; useful for CI and `make check`.
+* `-H` (or `--headless`) suppresses the visible window. A VirGL build still
+  needs a working OpenGL context for guest rendering.
 * `initrd-image` is optional and only used on the *legacy* boot path.
   The default `minimal.dtb` built with `ENABLE_EXTERNAL_ROOT=1` does not
   advertise initrd placement, so `-i` there requires either

@@ -215,9 +215,39 @@ ifeq ($(call has, VIRTIOGPU), 1)
     OBJS_EXTRA += vgpu-display-bridge.o
 endif
 
+# Main-thread GL/VirGL support is opt-in; VIRGL is advertised only after the
+# renderer, shared GL domain and immutable capability snapshots are ready.
+ENABLE_VIRGL ?= 0
+$(call set-feature, VIRGL)
+ifeq ($(call has, VIRGL),1)
+    ifneq ($(UNAME_S),Linux)
+        $(error ENABLE_VIRGL requires Linux and desktop OpenGL 3.3)
+    endif
+    ifneq ($(ENABLE_SDL),1)
+        $(error ENABLE_VIRGL requires ENABLE_SDL=1)
+    endif
+    ifneq ($(call has, VIRTIOGPU),1)
+        $(error ENABLE_VIRGL requires ENABLE_VIRTIOGPU=1)
+    endif
+    ifneq ($(shell pkg-config --exists epoxy sdl2 'virglrenderer >= 1.2.0' && echo yes),yes)
+        $(error ENABLE_VIRGL requires SDL2, libepoxy and virglrenderer >= 1.2.0 development packages)
+    endif
+    CFLAGS += -pthread $(shell pkg-config --cflags epoxy virglrenderer)
+    LDFLAGS += -pthread $(shell pkg-config --libs epoxy virglrenderer)
+    OBJS_EXTRA += vgpu-gl.o vgpu-image-gl.o vgpu-presenter-gl.o
+    OBJS_EXTRA += vgpu-renderer.o virtio-gpu-chain.o virtio-gpu-virgl.o
+    OBJS_EXTRA += vgpu-executor.o vgpu-renderer-inputs.o
+endif
+
+# One window backend supplies g_window. Guest feature negotiation still
+# requires the software GPU device in a VirGL build.
 ifneq ($(filter 1,$(call has, VIRTIOGPU) $(call has, VIRTIOINPUT)),)
     OBJS_EXTRA += window-sdl.o
-    OBJS_EXTRA += window-sw.o
+    ifeq ($(call has, VIRGL),1)
+        OBJS_EXTRA += window-gl.o
+    else
+        OBJS_EXTRA += window-sw.o
+    endif
 endif
 
 BIN = semu
