@@ -212,10 +212,11 @@ $(call set-feature, VIRTIOGPU)
 ifeq ($(call has, VIRTIOGPU), 1)
     OBJS_EXTRA += virtio-gpu.o
     OBJS_EXTRA += virtio-gpu-sw.o
-    OBJS_EXTRA += vgpu-display.o
+    OBJS_EXTRA += vgpu-display-bridge.o
 endif
 
 ifneq ($(filter 1,$(call has, VIRTIOGPU) $(call has, VIRTIOINPUT)),)
+    OBJS_EXTRA += window-sdl.o
     OBJS_EXTRA += window-sw.o
 endif
 

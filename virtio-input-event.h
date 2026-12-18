@@ -55,12 +55,6 @@ struct vinput_cmd {
     } u;
 };
 
-/* Poll and translate pending SDL events on the main thread. Returns true if a
- * quit/close request was observed, which tells the caller to shut down the
- * frontend loop.
- */
-bool vinput_handle_events(void);
-
 /* Pop one translated backend input event from the per-device queue. Called by
  * the emulator thread while draining work that arrived from the SDL/main
  * thread. dev_id selects which device's queue to read.

@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@
 #include "riscv.h"
 #include "riscv_private.h"
 #include "utils.h"
+#include "vgpu-display-bridge.h"
 #include "virtio-gpu.h"
 #include "virtio.h"
 
@@ -50,17 +52,124 @@
 #define VIRTIO_GPU_CMD_CASE(cmd, fn)                                 \
     case VIRTIO_GPU_CMD_##cmd:                                       \
         printf("(*) semu/virtio-gpu: %s\n", "VIRTIO_GPU_CMD_" #cmd); \
-        g_virtio_gpu_backend.fn(vgpu, vq_desc, plen);                \
-        break;
+        return backend->fn;
 #else
-#define VIRTIO_GPU_CMD_CASE(cmd, fn)                  \
-    case VIRTIO_GPU_CMD_##cmd:                        \
-        g_virtio_gpu_backend.fn(vgpu, vq_desc, plen); \
-        break;
+#define VIRTIO_GPU_CMD_CASE(cmd, fn) \
+    case VIRTIO_GPU_CMD_##cmd:       \
+        return backend->fn;
 #endif
 
-extern const struct virtio_gpu_cmd_backend g_virtio_gpu_backend;
-static virtio_gpu_data_t virtio_gpu_data;
+/* One device, one fixed bank. Only this translation unit can write it. */
+struct virtio_gpu_outputs {
+    uint32_t count;
+    struct virtio_gpu_scanout_info scanouts[VIRTIO_GPU_MAX_SCANOUTS];
+};
+static struct virtio_gpu_outputs outputs;
+static virtio_gpu_data_t virtio_gpu_data = {.outputs = &outputs};
+
+uint32_t virtio_gpu_scanout_count(const virtio_gpu_state_t *gpu)
+{
+    return PRIV(gpu)->outputs->count;
+}
+
+const struct virtio_gpu_scanout_info *virtio_gpu_scanout(
+    const virtio_gpu_state_t *gpu,
+    uint32_t id)
+{
+    const struct virtio_gpu_outputs *bank = PRIV(gpu)->outputs;
+    if (id >= bank->count || !bank->scanouts[id].enabled)
+        return NULL;
+    return &bank->scanouts[id];
+}
+
+static void clear_primary(struct virtio_gpu_scanout_info *out, uint32_t i)
+{
+    out->primary_resource_id = 0;
+    out->src = (struct virtio_gpu_rect) {0};
+    vgpu_display_publish_primary_clear(i);
+}
+
+static void clear_cursor(struct virtio_gpu_scanout_info *out, uint32_t i)
+{
+    out->cursor_resource_id = 0;
+    vgpu_display_publish_cursor_clear(i);
+}
+
+void virtio_gpu_set_primary(virtio_gpu_state_t *gpu,
+                            const struct virtio_gpu_set_scanout *req)
+{
+    uint32_t i = req->scanout_id;
+    assert(virtio_gpu_scanout(gpu, i));
+    struct virtio_gpu_scanout_info *out = &PRIV(gpu)->outputs->scanouts[i];
+    if (!req->resource_id) {
+        clear_primary(out, i);
+        return;
+    }
+    out->primary_resource_id = req->resource_id;
+    out->src = req->r;
+}
+
+static int32_t virtio_gpu_cursor_coord(uint32_t coord)
+{
+    /* Linux passes signed cursor plane 'crtc_x'/'crtc_y' through virtio-gpu's
+     * unsigned 32-bit wire fields. Decode that two's-complement value
+     * explicitly instead of relying on implementation-defined signed casts:
+     * values above 'INT32_MAX' represent negative coordinates, so subtract
+     * 2^32 to recover them, e.g. '0xffffffff' -> -1 and '0xfffffffe' -> -2.
+     */
+    if (coord <= (uint32_t) INT32_MAX)
+        return (int32_t) coord;
+    return (int32_t) ((int64_t) coord - ((int64_t) UINT32_MAX + 1));
+}
+
+bool virtio_gpu_update_cursor(virtio_gpu_state_t *gpu,
+                              const struct virtio_gpu_update_cursor *req,
+                              struct vgpu_display_payload *image)
+{
+    uint32_t i = req->pos.scanout_id;
+    assert(virtio_gpu_scanout(gpu, i));
+    int32_t x = virtio_gpu_cursor_coord(req->pos.x);
+    int32_t y = virtio_gpu_cursor_coord(req->pos.y);
+    if (req->hdr.type == VIRTIO_GPU_CMD_MOVE_CURSOR) {
+        assert(!image);
+        return vgpu_display_publish_cursor_move(i, x, y);
+    }
+    assert(req->hdr.type == VIRTIO_GPU_CMD_UPDATE_CURSOR);
+    struct virtio_gpu_scanout_info *out = &PRIV(gpu)->outputs->scanouts[i];
+    if (!req->resource_id) {
+        assert(!image);
+        clear_cursor(out, i);
+        return true;
+    }
+    if (!image || !vgpu_display_publish_cursor_set(i, image, x, y, req->hot_x,
+                                                   req->hot_y))
+        return false;
+    out->cursor_resource_id = req->resource_id;
+    return true;
+}
+
+void virtio_gpu_unbind_resource(virtio_gpu_state_t *gpu, uint32_t id)
+{
+    assert(id);
+    struct virtio_gpu_outputs *bank = PRIV(gpu)->outputs;
+    for (uint32_t i = 0; i < bank->count; i++) {
+        struct virtio_gpu_scanout_info *out = &bank->scanouts[i];
+        if (out->primary_resource_id == id)
+            clear_primary(out, i);
+        if (out->cursor_resource_id == id)
+            clear_cursor(out, i);
+    }
+}
+
+/* Advance both clear generations even if the current bindings are empty.
+ * The consumer may still hold pre-reset images. Preserve registered modes. */
+static void reset_outputs(struct virtio_gpu_outputs *bank)
+{
+    for (uint32_t i = 0; i < bank->count; i++) {
+        clear_primary(&bank->scanouts[i], i);
+        clear_cursor(&bank->scanouts[i], i);
+    }
+}
 
 void *virtio_gpu_mem_guest_to_host(virtio_gpu_state_t *vgpu,
                                    uint32_t addr,
@@ -145,11 +254,35 @@ uint32_t virtio_gpu_write_ctrl_response(
     return sizeof(*response);
 }
 
+static void virtio_gpu_fill_modes(virtio_gpu_state_t *vgpu,
+                                  struct virtio_gpu_resp_disp_info *response)
+{
+    /* 'GET_DISPLAY_INFO' exposes scanouts as the 'pmodes[]' array, so the array
+     * index is the guest-visible 'scanout_id' used by later requests such as
+     * 'SET_SCANOUT' and 'GET_EDID'.
+     *
+     * The spec describes 'pmodes[]' as per-scanout information but does not
+     * spell out this mapping as a separate rule. semu follows the implicit
+     * model where 'pmodes[i]' describes scanout ID 'i' because later requests
+     * only carry a 'scanout_id', and Linux does the same when it copies
+     * 'resp->pmodes[i]' into 'outputs[i]' and later sends 'output->index' in
+     * 'SET_SCANOUT'. See 'virtgpu_vq.c' and 'virtgpu_display.c' for more
+     * details.
+     */
+    const struct virtio_gpu_outputs *bank = PRIV(vgpu)->outputs;
+    for (uint32_t i = 0; i < bank->count; i++) {
+        response->pmodes[i].r.width = bank->scanouts[i].width;
+        response->pmodes[i].r.height = bank->scanouts[i].height;
+        response->pmodes[i].enabled = bank->scanouts[i].enabled;
+    }
+}
+
 /* 'virtio_gpu' protocol handlers */
 void virtio_gpu_get_display_info_handler(virtio_gpu_state_t *vgpu,
-                                         struct virtq_desc *vq_desc,
-                                         uint32_t *plen)
+                                         struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     struct virtio_gpu_ctrl_hdr *request = virtio_gpu_get_request(
         vgpu, vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!request) {
@@ -177,24 +310,7 @@ void virtio_gpu_get_display_info_handler(virtio_gpu_state_t *vgpu,
     memset(response, 0, sizeof(*response));
     response->hdr.type = VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
 
-    /* 'GET_DISPLAY_INFO' exposes scanouts as the 'pmodes[]' array, so the array
-     * index is the guest-visible 'scanout_id' used by later requests such as
-     * 'SET_SCANOUT' and 'GET_EDID'.
-     *
-     * The spec describes 'pmodes[]' as per-scanout information but does not
-     * spell out this mapping as a separate rule. semu follows the implicit
-     * model where 'pmodes[i]' describes scanout ID 'i' because later requests
-     * only carry a 'scanout_id', and Linux does the same when it copies
-     * 'resp->pmodes[i]' into 'outputs[i]' and later sends 'output->index' in
-     * 'SET_SCANOUT'. See 'virtgpu_vq.c' and 'virtgpu_display.c' for more
-     * details.
-     */
-    int scanout_num = PRIV(vgpu)->num_scanouts;
-    for (int i = 0; i < scanout_num; i++) {
-        response->pmodes[i].r.width = PRIV(vgpu)->scanouts[i].width;
-        response->pmodes[i].r.height = PRIV(vgpu)->scanouts[i].height;
-        response->pmodes[i].enabled = PRIV(vgpu)->scanouts[i].enabled;
-    }
+    virtio_gpu_fill_modes(vgpu, response);
 
     if (request->flags & VIRTIO_GPU_FLAG_FENCE) {
         response->hdr.flags = VIRTIO_GPU_FLAG_FENCE;
@@ -528,9 +644,10 @@ static void virtio_gpu_generate_edid(uint8_t *edid,
 }
 
 void virtio_gpu_get_edid_handler(virtio_gpu_state_t *vgpu,
-                                 struct virtq_desc *vq_desc,
-                                 uint32_t *plen)
+                                 struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     struct virtio_gpu_cmd_get_edid *request = virtio_gpu_get_request(
         vgpu, vq_desc, sizeof(struct virtio_gpu_cmd_get_edid));
     if (!request) {
@@ -547,8 +664,9 @@ void virtio_gpu_get_edid_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    if (request->scanout >= PRIV(vgpu)->num_scanouts ||
-        !PRIV(vgpu)->scanouts[request->scanout].enabled) {
+    const struct virtio_gpu_scanout_info *scanout =
+        virtio_gpu_scanout(vgpu, request->scanout);
+    if (!scanout) {
         fprintf(stderr, VIRTIO_GPU_LOG_PREFIX "%s(): invalid scanout id %u\n",
                 __func__, request->scanout);
         *plen = virtio_gpu_write_ctrl_response(
@@ -558,9 +676,6 @@ void virtio_gpu_get_edid_handler(virtio_gpu_state_t *vgpu,
             virtio_gpu_set_fail(vgpu);
         return;
     }
-
-    const struct virtio_gpu_scanout_info *scanout =
-        &PRIV(vgpu)->scanouts[request->scanout];
 
     struct virtio_gpu_resp_edid *response = virtio_gpu_mem_guest_to_host(
         vgpu, response_desc->addr, sizeof(struct virtio_gpu_resp_edid));
@@ -583,10 +698,39 @@ void virtio_gpu_get_edid_handler(virtio_gpu_state_t *vgpu,
     *plen = sizeof(*response);
 }
 
-void virtio_gpu_cmd_undefined_handler(virtio_gpu_state_t *vgpu,
-                                      struct virtq_desc *vq_desc,
-                                      uint32_t *plen)
+#if SEMU_HAS(VIRGL)
+/* The 3D SG adapter owns contiguous reply storage. Keep display information
+ * and EDID generation in the protocol owner, with the ordinary SW handlers
+ * above retaining their descriptor parsing and response policy. */
+uint32_t virtio_gpu_virgl_display_response(virtio_gpu_state_t *vgpu,
+                                           uint32_t type,
+                                           uint32_t scanout_id,
+                                           void *response)
 {
+    if (type == VIRTIO_GPU_CMD_GET_DISPLAY_INFO) {
+        struct virtio_gpu_resp_disp_info *out = response;
+        memset(out, 0, sizeof(*out));
+        virtio_gpu_fill_modes(vgpu, out);
+        return VIRTIO_GPU_RESP_OK_DISPLAY_INFO;
+    }
+    const struct virtio_gpu_scanout_info *scanout =
+        virtio_gpu_scanout(vgpu, scanout_id);
+    if (!scanout)
+        return VIRTIO_GPU_RESP_ERR_INVALID_SCANOUT_ID;
+    struct virtio_gpu_resp_edid *out = response;
+    memset(out, 0, sizeof(*out));
+    out->size = EDID_BLOCK_SIZE;
+    virtio_gpu_generate_edid((uint8_t *) out->edid, scanout->width,
+                             scanout->height);
+    return VIRTIO_GPU_RESP_OK_EDID;
+}
+#endif
+
+void virtio_gpu_cmd_undefined_handler(virtio_gpu_state_t *vgpu,
+                                      struct virtio_gpu_request *cmd)
+{
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     struct virtio_gpu_ctrl_hdr *header = virtio_gpu_get_request(
         vgpu, vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!header) {
@@ -697,8 +841,22 @@ static int virtio_gpu_desc_handler(virtio_gpu_state_t *vgpu,
         return 0;
     }
 
-    /* Process the command */
-    switch (header->type) {
+    struct virtio_gpu_request cmd = {.desc = vq_desc};
+    virtio_gpu_cmd_func handler = virtio_gpu_lookup_command(vgpu, header->type);
+    if (!handler) {
+        virtio_gpu_cmd_undefined_handler(vgpu, &cmd);
+        return -1;
+    }
+    handler(vgpu, &cmd);
+    *plen = cmd.length;
+    return 0;
+}
+
+virtio_gpu_cmd_func virtio_gpu_lookup_command(virtio_gpu_state_t *gpu,
+                                              uint32_t type)
+{
+    const struct virtio_gpu_cmd_backend *backend = PRIV(gpu)->backend;
+    switch (type) {
         /* 2D commands */
         VIRTIO_GPU_CMD_CASE(GET_DISPLAY_INFO, get_display_info)
         VIRTIO_GPU_CMD_CASE(RESOURCE_CREATE_2D, resource_create_2d)
@@ -728,12 +886,47 @@ static int virtio_gpu_desc_handler(virtio_gpu_state_t *vgpu,
         VIRTIO_GPU_CMD_CASE(UPDATE_CURSOR, update_cursor)
         VIRTIO_GPU_CMD_CASE(MOVE_CURSOR, move_cursor)
     default:
-        virtio_gpu_cmd_undefined_handler(vgpu, vq_desc, plen);
-        return -1;
+        return NULL;
     }
-
-    return 0;
 }
+
+/* Software batches its used-index update. SG chains can outlive the current
+ * notification, so publish each of those independently on retirement. */
+static void append_used(virtio_gpu_state_t *gpu,
+                        virtio_gpu_queue_t *q,
+                        uint16_t used,
+                        uint16_t head,
+                        uint32_t length)
+{
+    uint32_t addr = q->QueueUsed + 1 + (used % q->QueueNum) * 2;
+    gpu->ram[addr] = head;
+    gpu->ram[addr + 1] = length;
+    q->last_avail++;
+}
+
+static void publish_used(virtio_gpu_state_t *gpu,
+                         const virtio_gpu_queue_t *q,
+                         uint16_t used)
+{
+    uint32_t *ram = gpu->ram;
+    ram[q->QueueUsed] =
+        (ram[q->QueueUsed] & MASK(16)) | ((uint32_t) used << 16);
+    if (!(ram[q->QueueAvail] & 1))
+        gpu->InterruptStatus |= VIRTIO_INT__USED_RING;
+}
+
+#if SEMU_HAS(VIRGL)
+void virtio_gpu_complete(virtio_gpu_state_t *gpu,
+                         unsigned index,
+                         uint16_t head,
+                         uint32_t length)
+{
+    virtio_gpu_queue_t *q = &gpu->queues[index];
+    uint16_t used = gpu->ram[q->QueueUsed] >> 16;
+    append_used(gpu, q, used, head, length);
+    publish_used(gpu, q, used + 1);
+}
+#endif
 
 static void virtio_gpu_queue_notify_handler(virtio_gpu_state_t *vgpu, int index)
 {
@@ -762,9 +955,8 @@ static void virtio_gpu_queue_notify_handler(virtio_gpu_state_t *vgpu, int index)
     if (queue->last_avail == new_avail)
         return;
 
-    /* Process them */
-    uint16_t new_used =
-        ram[queue->QueueUsed] >> 16; /* 'virtq_used.idx' (le16) */
+    const struct virtio_gpu_cmd_backend *backend = PRIV(vgpu)->backend;
+    uint16_t used = ram[queue->QueueUsed] >> 16;
     while (queue->last_avail != new_avail) {
         /* Obtain the index in the ring buffer */
         uint16_t queue_idx = queue->last_avail % queue->QueueNum;
@@ -778,42 +970,30 @@ static void virtio_gpu_queue_notify_handler(virtio_gpu_state_t *vgpu, int index)
         uint16_t buffer_idx = ram[queue->QueueAvail + 1 + queue_idx / 2] >>
                               (16 * (queue_idx % 2));
 
-        /* Consume request from the available queue and process the data in the
-         * descriptor list.
-         */
-        uint32_t len = 0;
-        int result =
-            virtio_gpu_desc_handler(vgpu, queue, index, buffer_idx, &len);
-        if (result != 0)
+        if (backend->dispatch_sg) {
+            if (!backend->dispatch_sg(vgpu, index, buffer_idx))
+                return;
+            continue;
+        }
+        uint32_t length = 0;
+        if (virtio_gpu_desc_handler(vgpu, queue, index, buffer_idx, &length))
             return;
-
-        /* Write used element information ('struct virtq_used_elem') to the used
-         * queue
-         */
-        uint32_t vq_used_addr =
-            queue->QueueUsed + 1 + (new_used % queue->QueueNum) * 2;
-        ram[vq_used_addr] = buffer_idx; /* 'virtq_used_elem.id'  (le32) */
-        ram[vq_used_addr + 1] = len;    /* 'virtq_used_elem.len' (le32) */
-        queue->last_avail++;
-        new_used++;
-
-        /* A sub-handler may have written a usable error response above and
-         * then marked the device for reset. Deliver that response through the
-         * used.idx update below and stop consuming further descriptors so the
-         * guest can observe the fail signal and reset the queue.
-         */
+        append_used(vgpu, queue, used++, buffer_idx, length);
+        /* A software handler can return an error reply and request reset.
+         * Publish that reply, but do not consume subsequent heads. */
         if (vgpu->Status & VIRTIO_STATUS__DEVICE_NEEDS_RESET)
             break;
     }
-
-    /* Update 'virtq_used.idx' (keep 'virtq_used.flags' in low 16 bits). */
-    ram[queue->QueueUsed] &= MASK(16); /* clear high 16 bits (idx) */
-    ram[queue->QueueUsed] |= ((uint32_t) new_used) << 16; /* set idx */
-
-    /* Send interrupt, unless 'VIRTQ_AVAIL_F_NO_INTERRUPT' is set. */
-    if (!(ram[queue->QueueAvail] & 1))
-        vgpu->InterruptStatus |= VIRTIO_INT__USED_RING;
+    if (!backend->dispatch_sg)
+        publish_used(vgpu, queue, used);
 }
+
+#if SEMU_HAS(VIRGL)
+void virtio_gpu_virgl_resume_ctrl(virtio_gpu_state_t *vgpu)
+{
+    virtio_gpu_queue_notify_handler(vgpu, VIRTIO_GPU_CONTROLQ);
+}
+#endif
 
 static inline uint32_t virtio_gpu_preprocess(virtio_gpu_state_t *vgpu,
                                              uint32_t addr)
@@ -826,12 +1006,40 @@ static inline uint32_t virtio_gpu_preprocess(virtio_gpu_state_t *vgpu,
 
 static void virtio_gpu_update_status(virtio_gpu_state_t *vgpu, uint32_t status)
 {
+#if SEMU_HAS(VIRGL)
+    if (status && !(vgpu->Status & VIRTIO_GPU_STATUS_FEATURES_OK) &&
+        (status & VIRTIO_GPU_STATUS_FEATURES_OK)) {
+        uint32_t supported =
+            VIRTIO_GPU_F_EDID | (virtio_gpu_virgl_capset_count(vgpu) ? 1U : 0U);
+        /* DRIVER_OK may have already admitted software work. Only a
+         * reset can release its resources and allow a backend change. */
+        if ((vgpu->Status & VIRTIO_STATUS__DRIVER_OK) ||
+            (vgpu->DriverFeatures & ~supported) ||
+            PRIV(vgpu)->driver_features_high != VIRTIO_F_VERSION_1) {
+            /* Reject negotiation without turning a nonzero status write into
+             * the explicit zero-write device reset operation below. */
+            vgpu->Status |= status & ~VIRTIO_GPU_STATUS_FEATURES_OK;
+            return;
+        }
+        PRIV(vgpu)->backend =
+            (vgpu->DriverFeatures & 1) ? &vgpu_virgl_backend : &vgpu_sw_backend;
+    }
+#endif
     vgpu->Status |= status;
     if (status)
         return;
 
-    if (g_virtio_gpu_backend.reset)
-        g_virtio_gpu_backend.reset(vgpu);
+    if (!PRIV(vgpu)->backend->reset(vgpu)) {
+        /* Stop may already have closed ordinary admission. Leave borrowed
+         * arrays alive for the mandatory final SHUTDOWN acknowledgement. */
+        virtio_gpu_set_fail(vgpu);
+        return;
+    }
+    reset_outputs(PRIV(vgpu)->outputs);
+    PRIV(vgpu)->backend = &vgpu_sw_backend;
+#if SEMU_HAS(VIRGL)
+    PRIV(vgpu)->driver_features_high = 0;
+#endif
 
     /* Reset VirtIO device state (feature negotiation, queue descriptors,
      * avail/used rings, status and interrupt registers). 'ram' and 'priv' are
@@ -842,8 +1050,8 @@ static void virtio_gpu_update_status(virtio_gpu_state_t *vgpu, uint32_t status)
      * It holds host-configured scanout info (display dimensions / enabled
      * flags) set up before the guest driver probes the device. The guest
      * re-queries this via 'CMD_GET_DISPLAY_INFO' after each reset, so it must
-     * survive. Renderer-specific bindings and resources live behind the
-     * backend hook and are reset before the generic device state is cleared.
+     * survive. The device clears bindings only after the backend has
+     * successfully released its resources.
      */
     uint32_t *ram = vgpu->ram;
     void *priv = vgpu->priv;
@@ -871,11 +1079,11 @@ static bool virtio_gpu_reg_read(virtio_gpu_state_t *vgpu,
         *value = VIRTIO_VENDOR_ID;
         return true;
     case _(DeviceFeatures):
-        /* TODO: Advertise virgl/3D and blob-resource feature bits after the
-         * backend supports their command and display paths.
-         */
         *value = vgpu->DeviceFeaturesSel == 0
                      ? VIRTIO_GPU_F_EDID
+#if SEMU_HAS(VIRGL)
+                           | (virtio_gpu_virgl_capset_count(vgpu) ? 1U : 0U)
+#endif
                      : (vgpu->DeviceFeaturesSel == 1 ? VIRTIO_F_VERSION_1 : 0);
         return true;
     case _(QueueNumMax):
@@ -920,14 +1128,18 @@ static bool virtio_gpu_reg_read(virtio_gpu_state_t *vgpu,
             return true;
         }
         case offsetof(struct virtio_gpu_config, num_scanouts): {
-            *value = PRIV(vgpu)->num_scanouts;
+            *value = PRIV(vgpu)->outputs->count;
             return true;
         }
         case offsetof(struct virtio_gpu_config, num_capsets): {
-            /* TODO: Return virgl capsets after implementing the corresponding
-             * 3D command backend. Zero capsets keeps guests on the 2D path.
-             */
+#if SEMU_HAS(VIRGL)
+            /* Only the negotiated 3D backend handles GET_CAPSET_INFO. */
+            *value = vgpu_virgl_active(vgpu)
+                         ? virtio_gpu_virgl_capset_count(vgpu)
+                         : 0;
+#else
             *value = 0;
+#endif
             return true;
         }
         default:
@@ -1006,6 +1218,14 @@ static bool virtio_gpu_reg_write(virtio_gpu_state_t *vgpu,
         vgpu->DeviceFeaturesSel = value;
         return true;
     case _(DriverFeatures):
+#if SEMU_HAS(VIRGL)
+        if (vgpu->Status & VIRTIO_GPU_STATUS_FEATURES_OK)
+            return true;
+        if (vgpu->DriverFeaturesSel == 1)
+            PRIV(vgpu)->driver_features_high = value;
+        else if (vgpu->DriverFeaturesSel > 1 && value)
+            virtio_gpu_set_fail(vgpu);
+#endif
         if (vgpu->DriverFeaturesSel == 0)
             vgpu->DriverFeatures = value;
         return true;
@@ -1025,6 +1245,9 @@ static bool virtio_gpu_reg_write(virtio_gpu_state_t *vgpu,
             virtio_gpu_set_fail(vgpu);
         return true;
     case _(QueueReady):
+#if SEMU_HAS(VIRGL)
+        vgpu_virgl_cancel_queue(vgpu, vgpu->QueueSel);
+#endif
         VIRTIO_GPU_QUEUE.ready = value & 1;
         if (value & 1) {
             /* Validate that the full rings fit in guest RAM before allowing
@@ -1161,13 +1384,15 @@ void virtio_gpu_init(virtio_gpu_state_t *vgpu)
     initialized = true;
 
     vgpu->priv = &virtio_gpu_data;
+    PRIV(vgpu)->backend = &vgpu_sw_backend;
 }
 
 uint32_t virtio_gpu_register_scanout(virtio_gpu_state_t *vgpu,
                                      uint32_t width,
                                      uint32_t height)
 {
-    int scanout_num = PRIV(vgpu)->num_scanouts;
+    struct virtio_gpu_outputs *bank = PRIV(vgpu)->outputs;
+    int scanout_num = bank->count;
     if (scanout_num >= VIRTIO_GPU_MAX_SCANOUTS) {
         /* Registration is init-only today. Return an error instead if scanout
          * creation becomes dynamic or guest-triggered.
@@ -1178,21 +1403,18 @@ uint32_t virtio_gpu_register_scanout(virtio_gpu_state_t *vgpu,
         exit(EXIT_FAILURE);
     }
 
-    PRIV(vgpu)->scanouts[scanout_num].width = width;
-    PRIV(vgpu)->scanouts[scanout_num].height = height;
-    PRIV(vgpu)->scanouts[scanout_num].enabled = 1;
-    PRIV(vgpu)->scanouts[scanout_num].primary_resource_id = 0;
-    PRIV(vgpu)->scanouts[scanout_num].cursor_resource_id = 0;
-    PRIV(vgpu)->scanouts[scanout_num].src_x = 0;
-    PRIV(vgpu)->scanouts[scanout_num].src_y = 0;
-    PRIV(vgpu)->scanouts[scanout_num].src_w = 0;
-    PRIV(vgpu)->scanouts[scanout_num].src_h = 0;
+    bank->scanouts[scanout_num] = (struct virtio_gpu_scanout_info) {
+        .width = width,
+        .height = height,
+        .enabled = 1,
+    };
 
     /* 'scanout_num' will match the guest-visible 'scanout_id'. See
      * 'virtio_gpu_get_display_info_handler()' above for how that index is
      * exposed to the guest and later reused in 'SET_SCANOUT'/'GET_EDID'.
      */
-    PRIV(vgpu)->num_scanouts++;
+    bank->count++;
+    vgpu_display_set_scanout_count(bank->count);
 
     return (uint32_t) scanout_num;
 }

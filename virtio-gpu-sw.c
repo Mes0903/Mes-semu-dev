@@ -7,11 +7,9 @@
 
 #include "device.h"
 #include "utils.h"
-#include "vgpu-display.h"
+#include "vgpu-display-bridge.h"
 #include "virtio-gpu.h"
 #include "virtio.h"
-
-#define PRIV(x) ((virtio_gpu_data_t *) x->priv)
 
 /* Host-side images are allocated per resource with 'calloc()'. Track their
  * aggregate size and cap it at 256 MiB.
@@ -104,18 +102,6 @@ static bool vgpu_sw_u64_mul_overflow(uint64_t a, uint64_t b, uint64_t *out)
 
     *out = a * b;
     return false;
-}
-
-static bool vgpu_sw_rect_fits(uint32_t width,
-                              uint32_t height,
-                              const struct virtio_gpu_rect *rect)
-{
-    if (rect->width == 0 || rect->height == 0)
-        return false;
-    if (rect->x >= width || rect->y >= height)
-        return false;
-
-    return rect->width <= width - rect->x && rect->height <= height - rect->y;
 }
 
 static bool vgpu_sw_transfer_source_fits(
@@ -217,17 +203,6 @@ static struct vgpu_sw_resource_2d *vgpu_sw_get_resource_2d(uint32_t resource_id)
     return NULL;
 }
 
-static struct virtio_gpu_scanout_info *vgpu_sw_get_scanout(
-    virtio_gpu_state_t *vgpu,
-    uint32_t scanout_id)
-{
-    if (scanout_id >= PRIV(vgpu)->num_scanouts)
-        return NULL;
-
-    struct virtio_gpu_scanout_info *scanout = &PRIV(vgpu)->scanouts[scanout_id];
-    return scanout->enabled ? scanout : NULL;
-}
-
 static struct vgpu_display_payload *vgpu_sw_create_window_payload(
     const struct vgpu_sw_resource_2d *res_2d,
     const struct virtio_gpu_scanout_info *scanout,
@@ -254,10 +229,10 @@ static struct vgpu_display_payload *vgpu_sw_create_window_payload(
         /* Primary scanouts can expose only a sub-rectangle of the resource.
          * Record that view before snapshotting it.
          */
-        src_x = scanout->src_x;
-        src_y = scanout->src_y;
-        width = scanout->src_w;
-        height = scanout->src_h;
+        src_x = scanout->src.x;
+        src_y = scanout->src.y;
+        width = scanout->src.width;
+        height = scanout->src.height;
     }
 
     if (width == 0 || height == 0) {
@@ -308,6 +283,9 @@ static struct vgpu_display_payload *vgpu_sw_create_window_payload(
         return NULL;
     }
 
+#if SEMU_HAS(VIRGL)
+    payload->kind = VGPU_DISPLAY_CPU;
+#endif
     payload->cpu.format = res_2d->format;
     payload->cpu.width = width;
     payload->cpu.height = height;
@@ -336,30 +314,9 @@ static struct vgpu_display_payload *vgpu_sw_create_window_payload(
 }
 
 /* Backend Implementation */
-static void vgpu_sw_reset(virtio_gpu_state_t *vgpu)
+static bool vgpu_sw_reset(virtio_gpu_state_t *vgpu)
 {
-    /* The display queue may still hold older 'PRIMARY_SET' / 'CURSOR_SET'
-     * frames published before this reset. Publishing 'CLEAR' advances the
-     * per-plane generation; 'vgpu_display_pop_cmd()' consumes those clears
-     * first, then drops older queued frame commands as stale.
-     *
-     * Queued frame payloads are deep copies, so destroying resources after the
-     * clear publication cannot dangle any display payload still in the bridge.
-     * The display queue is SPSC and consumer-owned, so reset does not drain it
-     * from the producer side. The bounded queue releases stale payloads when
-     * the SDL consumer pops them.
-     */
-    for (uint32_t i = 0; i < PRIV(vgpu)->num_scanouts; i++) {
-        PRIV(vgpu)->scanouts[i].primary_resource_id = 0;
-        PRIV(vgpu)->scanouts[i].cursor_resource_id = 0;
-        PRIV(vgpu)->scanouts[i].src_x = 0;
-        PRIV(vgpu)->scanouts[i].src_y = 0;
-        PRIV(vgpu)->scanouts[i].src_w = 0;
-        PRIV(vgpu)->scanouts[i].src_h = 0;
-        vgpu_display_publish_primary_clear(i);
-        vgpu_display_publish_cursor_clear(i);
-    }
-
+    (void) vgpu;
     struct list_head *curr, *next;
     list_for_each_safe (curr, next, &g_vgpu_sw_res_2d_list) {
         struct vgpu_sw_resource_2d *res_2d =
@@ -367,12 +324,14 @@ static void vgpu_sw_reset(virtio_gpu_state_t *vgpu)
 
         vgpu_sw_destroy_resource_2d(res_2d);
     }
+    return true;
 }
 
 static void vgpu_sw_resource_create_2d_handler(virtio_gpu_state_t *vgpu,
-                                               struct virtq_desc *vq_desc,
-                                               uint32_t *plen)
+                                               struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -451,19 +410,7 @@ static void vgpu_sw_resource_create_2d_handler(virtio_gpu_state_t *vgpu,
     res_2d->resource_id = request->resource_id;
 
     /* The software backend currently supports only 32bpp packed formats. */
-    uint32_t bits_per_pixel;
-    switch (request->format) {
-    case VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM:
-    case VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM:
-    case VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM:
-    case VIRTIO_GPU_FORMAT_X8R8G8B8_UNORM:
-    case VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM:
-    case VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM:
-    case VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM:
-    case VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM:
-        bits_per_pixel = 32;
-        break;
-    default:
+    if (!virtio_gpu_valid_2d_format(request->format)) {
         fprintf(stderr, VIRTIO_GPU_LOG_PREFIX "%s(): unsupported format %u\n",
                 __func__, request->format);
         free(res_2d);
@@ -479,7 +426,7 @@ static void vgpu_sw_resource_create_2d_handler(virtio_gpu_state_t *vgpu,
     res_2d->width = request->width;
     res_2d->height = request->height;
     res_2d->format = request->format;
-    res_2d->bits_per_pixel = bits_per_pixel;
+    res_2d->bits_per_pixel = 32;
 
     /* Compute the row stride in a wider type first, then narrow it only after
      * checking the final byte count still fits in 'uint32_t'. Otherwise a large
@@ -561,9 +508,10 @@ static void vgpu_sw_resource_create_2d_handler(virtio_gpu_state_t *vgpu,
 }
 
 static void vgpu_sw_cmd_resource_unref_handler(virtio_gpu_state_t *vgpu,
-                                               struct virtq_desc *vq_desc,
-                                               uint32_t *plen)
+                                               struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -596,25 +544,7 @@ static void vgpu_sw_cmd_resource_unref_handler(virtio_gpu_state_t *vgpu,
     }
 
     /* Clear any visible plane using this resource before it is freed. */
-    for (uint32_t i = 0; i < PRIV(vgpu)->num_scanouts; i++) {
-        struct virtio_gpu_scanout_info *scanout = &PRIV(vgpu)->scanouts[i];
-
-        if (!scanout->enabled)
-            continue;
-
-        if (scanout->primary_resource_id == request->resource_id) {
-            scanout->primary_resource_id = 0;
-            scanout->src_x = scanout->src_y = 0;
-            scanout->src_w = scanout->src_h = 0;
-            vgpu_display_publish_primary_clear(i);
-        }
-
-        if (scanout->cursor_resource_id == request->resource_id) {
-            scanout->cursor_resource_id = 0;
-            vgpu_display_publish_cursor_clear(i);
-        }
-    }
-
+    virtio_gpu_unbind_resource(vgpu, request->resource_id);
     vgpu_sw_destroy_resource_2d(res_2d);
 
     *plen = virtio_gpu_write_ctrl_response(vgpu, &request->hdr, response_desc,
@@ -624,9 +554,10 @@ static void vgpu_sw_cmd_resource_unref_handler(virtio_gpu_state_t *vgpu,
 }
 
 static void vgpu_sw_cmd_set_scanout_handler(virtio_gpu_state_t *vgpu,
-                                            struct virtq_desc *vq_desc,
-                                            uint32_t *plen)
+                                            struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -643,8 +574,8 @@ static void vgpu_sw_cmd_set_scanout_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    struct virtio_gpu_scanout_info *scanout =
-        vgpu_sw_get_scanout(vgpu, request->scanout_id);
+    const struct virtio_gpu_scanout_info *scanout =
+        virtio_gpu_scanout(vgpu, request->scanout_id);
     if (!scanout) {
         fprintf(stderr, VIRTIO_GPU_LOG_PREFIX "%s(): invalid scanout id %u\n",
                 __func__, request->scanout_id);
@@ -663,13 +594,8 @@ static void vgpu_sw_cmd_set_scanout_handler(virtio_gpu_state_t *vgpu,
      * as 'handle + 1', so they are always greater than 0. See
      * 'virtgpu_object.c' for details.
      */
-    if (request->resource_id == 0) {
-        scanout->primary_resource_id = 0;
-        scanout->src_x = scanout->src_y = 0;
-        scanout->src_w = scanout->src_h = 0;
-        vgpu_display_publish_primary_clear(request->scanout_id);
-        goto leave;
-    }
+    if (!request->resource_id)
+        goto commit;
 
     /* Retrieve 2D resource */
     struct vgpu_sw_resource_2d *res_2d =
@@ -688,7 +614,7 @@ static void vgpu_sw_cmd_set_scanout_handler(virtio_gpu_state_t *vgpu,
     /* Validate that the source rectangle fits within the resource without
      * relying on wrapping 32-bit additions.
      */
-    if (!vgpu_sw_rect_fits(res_2d->width, res_2d->height, &request->r)) {
+    if (!virtio_gpu_rect_fits(res_2d->width, res_2d->height, &request->r)) {
         fprintf(stderr,
                 VIRTIO_GPU_LOG_PREFIX
                 "%s(): source rect %u,%u %ux%u exceeds resource %ux%u\n",
@@ -720,14 +646,8 @@ static void vgpu_sw_cmd_set_scanout_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    /* Bind scanout with resource and record the source rectangle */
-    scanout->primary_resource_id = res_2d->resource_id;
-    scanout->src_x = request->r.x;
-    scanout->src_y = request->r.y;
-    scanout->src_w = request->r.width;
-    scanout->src_h = request->r.height;
-
-leave:
+commit:
+    virtio_gpu_set_primary(vgpu, request);
     *plen = virtio_gpu_write_ctrl_response(vgpu, &request->hdr, response_desc,
                                            VIRTIO_GPU_RESP_OK_NODATA);
     if (!*plen)
@@ -735,9 +655,10 @@ leave:
 }
 
 static void vgpu_sw_cmd_resource_flush_handler(virtio_gpu_state_t *vgpu,
-                                               struct virtq_desc *vq_desc,
-                                               uint32_t *plen)
+                                               struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -768,7 +689,7 @@ static void vgpu_sw_cmd_resource_flush_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    if (!vgpu_sw_rect_fits(res_2d->width, res_2d->height, &request->r)) {
+    if (!virtio_gpu_rect_fits(res_2d->width, res_2d->height, &request->r)) {
         fprintf(stderr,
                 VIRTIO_GPU_LOG_PREFIX
                 "%s(): invalid flush rect %u,%u %ux%u for resource %u size "
@@ -788,18 +709,18 @@ static void vgpu_sw_cmd_resource_flush_handler(virtio_gpu_state_t *vgpu,
      * source rectangle recorded by 'SET_SCANOUT' to display only the requested
      * sub-region of the resource.
      */
-    for (uint32_t i = 0; i < PRIV(vgpu)->num_scanouts; i++) {
-        struct virtio_gpu_scanout_info *scanout = &PRIV(vgpu)->scanouts[i];
-
-        if (!scanout->enabled ||
-            scanout->primary_resource_id != request->resource_id)
+    uint32_t count = virtio_gpu_scanout_count(vgpu);
+    for (uint32_t i = 0; i < count; i++) {
+        const struct virtio_gpu_scanout_info *scanout =
+            virtio_gpu_scanout(vgpu, i);
+        if (!scanout || scanout->primary_resource_id != request->resource_id)
             continue;
 
         /* Keep the producer non-blocking: if the display queue is full or
          * snapshot allocation fails below, this flush frame for scanout 'i' is
          * dropped and the frontend keeps showing its previous published frame.
          */
-        if (!vgpu_display_can_publish())
+        if (!vgpu_display_can_publish_primary())
             continue;
 
         struct vgpu_display_payload *payload =
@@ -820,10 +741,12 @@ static void vgpu_sw_cmd_resource_flush_handler(virtio_gpu_state_t *vgpu,
         virtio_gpu_set_fail(vgpu);
 }
 
-static void vgpu_sw_cmd_transfer_to_host_2d_handler(virtio_gpu_state_t *vgpu,
-                                                    struct virtq_desc *vq_desc,
-                                                    uint32_t *plen)
+static void vgpu_sw_cmd_transfer_to_host_2d_handler(
+    virtio_gpu_state_t *vgpu,
+    struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -871,7 +794,7 @@ static void vgpu_sw_cmd_transfer_to_host_2d_handler(virtio_gpu_state_t *vgpu,
      * without relying on wrapping 32-bit additions. Mirrors the check in
      * 'vgpu_sw_cmd_set_scanout_handler()'.
      */
-    if (!vgpu_sw_rect_fits(res_2d->width, res_2d->height, &req->r)) {
+    if (!virtio_gpu_rect_fits(res_2d->width, res_2d->height, &req->r)) {
         fprintf(stderr,
                 VIRTIO_GPU_LOG_PREFIX
                 "%s(): invalid transfer rect %u,%u %ux%u for resource %u size "
@@ -919,9 +842,10 @@ static void vgpu_sw_cmd_transfer_to_host_2d_handler(virtio_gpu_state_t *vgpu,
 
 static void vgpu_sw_cmd_resource_attach_backing_handler(
     virtio_gpu_state_t *vgpu,
-    struct virtq_desc *vq_desc,
-    uint32_t *plen)
+    struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -1078,9 +1002,10 @@ static void vgpu_sw_cmd_resource_attach_backing_handler(
 
 static void vgpu_sw_cmd_resource_detach_backing_handler(
     virtio_gpu_state_t *vgpu,
-    struct virtq_desc *vq_desc,
-    uint32_t *plen)
+    struct virtio_gpu_request *cmd)
 {
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     const struct virtq_desc *response_desc = virtio_gpu_get_response_desc(
         vq_desc, sizeof(struct virtio_gpu_ctrl_hdr));
     if (!response_desc) {
@@ -1135,23 +1060,11 @@ static void vgpu_sw_cmd_resource_detach_backing_handler(
         virtio_gpu_set_fail(vgpu);
 }
 
-static int32_t vgpu_sw_decode_cursor_coord(uint32_t coord)
+static void vgpu_sw_cmd_cursor_handler(virtio_gpu_state_t *vgpu,
+                                       struct virtio_gpu_request *cmd)
 {
-    /* Linux passes signed cursor plane 'crtc_x'/'crtc_y' through virtio-gpu's
-     * unsigned 32-bit wire fields. Decode that two's-complement value
-     * explicitly instead of relying on implementation-defined signed casts:
-     * values above 'INT32_MAX' represent negative coordinates, so subtract
-     * 2^32 to recover them, e.g. '0xffffffff' -> -1 and '0xfffffffe' -> -2.
-     */
-    if (coord <= (uint32_t) INT32_MAX)
-        return (int32_t) coord;
-    return (int32_t) ((int64_t) coord - ((int64_t) UINT32_MAX + 1));
-}
-
-static void vgpu_sw_cmd_update_cursor_handler(virtio_gpu_state_t *vgpu,
-                                              struct virtq_desc *vq_desc,
-                                              uint32_t *plen)
-{
+    struct virtq_desc *vq_desc = cmd->desc;
+    uint32_t *plen = &cmd->length;
     struct virtio_gpu_update_cursor *cursor = virtio_gpu_get_request(
         vgpu, vq_desc, sizeof(struct virtio_gpu_update_cursor));
     if (!cursor) {
@@ -1160,17 +1073,9 @@ static void vgpu_sw_cmd_update_cursor_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    /* Cursorq commands have no response descriptor. There is no way to ACK a
-     * fence, so reject fenced cursor commands at the device boundary instead
-     * of silently applying them and leaving the guest blocked waiting for the
-     * fence response.
-     *
-     * Current Linux sends cursor buffers through 'virtio_gpu_queue_cursor()'
-     * without fencing and with a single out descriptor, so list it as an TODO.
-     *
-     * TODO: Support fenced cursor commands by handling a response descriptor,
-     * echoing the fence id, and auditing every cursor success/error path to
-     * emit a proper control response instead of len=0.
+    /* The software cursor path accepts one output descriptor and cannot
+     * acknowledge a fence. Reject it before changing the cursor. The VirGL
+     * backend handles its own chains with a writable response descriptor.
      */
     if (cursor->hdr.flags & VIRTIO_GPU_FLAG_FENCE) {
         fprintf(stderr,
@@ -1182,24 +1087,18 @@ static void vgpu_sw_cmd_update_cursor_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    struct virtio_gpu_scanout_info *scanout =
-        vgpu_sw_get_scanout(vgpu, cursor->pos.scanout_id);
+    const struct virtio_gpu_scanout_info *scanout =
+        virtio_gpu_scanout(vgpu, cursor->pos.scanout_id);
     if (!scanout) {
         virtio_gpu_set_fail(vgpu);
         *plen = 0;
         return;
     }
 
-    /* Keep 'resource_id' 0 unavailable for real resources. The virtio spec
-     * explicitly documents 'resource_id = 0' as the 'SET_SCANOUT' disable
-     * sentinel.
-     * The Linux virtio-gpu driver also allocates guest-generated resource IDs
-     * as 'handle + 1', so they are always greater than 0. See
-     * 'virtgpu_object.c' for details.
-     */
-    if (cursor->resource_id == 0) {
-        scanout->cursor_resource_id = 0;
-        vgpu_display_publish_cursor_clear(cursor->pos.scanout_id);
+    /* MOVE and hide need no resource lifetime or pixel snapshot. */
+    if (cursor->hdr.type == VIRTIO_GPU_CMD_MOVE_CURSOR ||
+        !cursor->resource_id) {
+        virtio_gpu_update_cursor(vgpu, cursor, NULL);
         *plen = 0;
         return;
     }
@@ -1225,78 +1124,12 @@ static void vgpu_sw_cmd_update_cursor_handler(virtio_gpu_state_t *vgpu,
         return;
     }
 
-    /* Cursor commands have no response. If publication would drop this frame,
-     * keep 'cursor_resource_id' unchanged because it tracks the cursor that is
-     * still visible and is used by RESOURCE_UNREF to decide whether to publish
-     * a clear.
-     */
-    if (!vgpu_display_can_publish()) {
-        *plen = 0;
-        return;
+    if (vgpu_display_is_available()) {
+        struct vgpu_display_payload *payload =
+            vgpu_sw_create_window_payload(res_2d, NULL, "cursor");
+        if (payload)
+            virtio_gpu_update_cursor(vgpu, cursor, payload);
     }
-
-    struct vgpu_display_payload *payload =
-        vgpu_sw_create_window_payload(res_2d, NULL, "cursor");
-    if (!payload) {
-        /* Allocation failure has the same visible result as a dropped
-         * publication: keep the old cursor binding.
-         */
-        *plen = 0;
-        return;
-    }
-    scanout->cursor_resource_id = cursor->resource_id;
-    vgpu_display_publish_cursor_set(cursor->pos.scanout_id, payload,
-                                    vgpu_sw_decode_cursor_coord(cursor->pos.x),
-                                    vgpu_sw_decode_cursor_coord(cursor->pos.y),
-                                    cursor->hot_x, cursor->hot_y);
-
-    *plen = 0;
-}
-
-static void vgpu_sw_cmd_move_cursor_handler(virtio_gpu_state_t *vgpu,
-                                            struct virtq_desc *vq_desc,
-                                            uint32_t *plen)
-{
-    struct virtio_gpu_update_cursor *cursor = virtio_gpu_get_request(
-        vgpu, vq_desc, sizeof(struct virtio_gpu_update_cursor));
-    if (!cursor) {
-        virtio_gpu_set_fail(vgpu);
-        *plen = 0;
-        return;
-    }
-
-    /* Cursorq commands have no response descriptor. There is no way to ACK a
-     * fence, so reject fenced cursor commands at the device boundary instead
-     * of silently applying them and leaving the guest blocked waiting for the
-     * fence response.
-     *
-     * Current Linux sends cursor buffers through 'virtio_gpu_queue_cursor()'
-     * without fencing and with a single out descriptor, so list it as an TODO.
-     *
-     * TODO: Support fenced cursor commands by handling a response descriptor,
-     * echoing the fence id, and auditing every cursor success/error path to
-     * emit a proper control response instead of len=0.
-     */
-    if (cursor->hdr.flags & VIRTIO_GPU_FLAG_FENCE) {
-        fprintf(stderr,
-                VIRTIO_GPU_LOG_PREFIX
-                "%s(): fenced cursor command is unsupported\n",
-                __func__);
-        virtio_gpu_set_fail(vgpu);
-        *plen = 0;
-        return;
-    }
-
-    if (!vgpu_sw_get_scanout(vgpu, cursor->pos.scanout_id)) {
-        virtio_gpu_set_fail(vgpu);
-        *plen = 0;
-        return;
-    }
-
-    /* Move cursor to new position */
-    vgpu_display_publish_cursor_move(
-        cursor->pos.scanout_id, vgpu_sw_decode_cursor_coord(cursor->pos.x),
-        vgpu_sw_decode_cursor_coord(cursor->pos.y));
 
     *plen = 0;
 }
@@ -1306,10 +1139,10 @@ static void vgpu_sw_cmd_move_cursor_handler(virtio_gpu_state_t *vgpu,
  * virgl/3D contexts, and blob mappings intentionally stay routed to
  * 'VIRTIO_GPU_CMD_UNDEF' so unsupported guest paths fail explicitly.
  *
- * TODO: Implement these handlers after the feature bits, backend resource
- * model, and display payload path grow matching virgl/blob support.
+ * Negotiating VirGL switches the entire device to vgpu_virgl_backend,
+ * including its 2D commands and cursor updates.
  */
-const struct virtio_gpu_cmd_backend g_virtio_gpu_backend = {
+const struct virtio_gpu_cmd_backend vgpu_sw_backend = {
     .reset = vgpu_sw_reset,
     .get_display_info = virtio_gpu_get_display_info_handler,
     .resource_create_2d = vgpu_sw_resource_create_2d_handler,
@@ -1335,6 +1168,6 @@ const struct virtio_gpu_cmd_backend g_virtio_gpu_backend = {
     .submit_3d = VIRTIO_GPU_CMD_UNDEF,
     .resource_map_blob = VIRTIO_GPU_CMD_UNDEF,
     .resource_unmap_blob = VIRTIO_GPU_CMD_UNDEF,
-    .update_cursor = vgpu_sw_cmd_update_cursor_handler,
-    .move_cursor = vgpu_sw_cmd_move_cursor_handler,
+    .update_cursor = vgpu_sw_cmd_cursor_handler,
+    .move_cursor = vgpu_sw_cmd_cursor_handler,
 };

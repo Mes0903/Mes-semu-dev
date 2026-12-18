@@ -5,20 +5,23 @@
 
 #if SEMU_HAS(VIRTIOINPUT) || SEMU_HAS(VIRTIOGPU)
 
+struct vgpu_renderer;
+struct window_result {
+    bool ok;
+    /* The GPU client may borrow this handle until window_cleanup(). An
+     * input-only or software frontend has no renderer to lend. */
+    struct vgpu_renderer *gpu;
+};
+
 struct window_backend {
-    /* When headless is true, the backend skips SDL_Init / window creation and
-     * behaves as if SDL had failed -- useful for batch runs (CI, 'make check')
-     * that have no display attached.
-     * The caller also passes the default SDL window size. VirtIO-GPU builds
-     * use it as the initial scanout size; input-only builds use it for the
-     * grab target window because they do not have a display mode of their own.
-     */
-    void (*window_init)(bool headless, uint32_t width, uint32_t height);
-    /* Main loop function that runs on the main thread. If non-NULL, the
-     * emulator runs in a background thread while this function handles window
-     * events on the main thread.
-     * Returns when the emulator should exit.
-     */
+    /* Main thread, before guest execution. Headless suppresses the visible
+     * window, but the backend may still need a working graphics runtime.
+     * Failure leaves no frontend for the caller to clean up. */
+    struct window_result (*window_init)(bool headless,
+                                        uint32_t width,
+                                        uint32_t height);
+    /* A backend with a main loop runs on main while the emulator runs in a
+     * worker. Return only when it is safe for main to join that worker. */
     void (*window_main_loop)(void);
     /* Called from the emulator thread when 'semu_run()' returns, to unblock
      * 'window_main_loop()' so the main thread can proceed to 'pthread_join()'.
@@ -28,9 +31,7 @@ struct window_backend {
      * after initialization fails before the producer starts.
      */
     void (*window_cleanup)(void);
-    /* Returns true once the window has been closed (or initialization fell
-     * back to headless mode). Safe to call from any thread.
-     */
+    /* Report a stop request. Safe to call from any thread. */
     bool (*window_is_closed)(void);
     /* Register the write end of the wake pipe used to break the emulator
      * thread out of 'poll(-1)' when the backend queues work for it.

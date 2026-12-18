@@ -345,6 +345,43 @@ void virtio_gpu_init(virtio_gpu_state_t *vgpu);
 uint32_t virtio_gpu_register_scanout(virtio_gpu_state_t *vgpu,
                                      uint32_t width,
                                      uint32_t height);
+
+/* The window lends the device an opaque client before the worker starts.
+ * On startup failure discard the unused binding locally. Once the worker
+ * starts, only it can finish the device, while the frontend is still live.
+ */
+struct vgpu_renderer;
+#if SEMU_HAS(VIRGL)
+bool virtio_gpu_bind(virtio_gpu_state_t *gpu, struct vgpu_renderer *client);
+void virtio_gpu_abort_start(virtio_gpu_state_t *gpu);
+bool virtio_gpu_finish(virtio_gpu_state_t *gpu);
+/* Progress pending completions and cap a poll(2) timeout in milliseconds. */
+int virtio_gpu_service(virtio_gpu_state_t *gpu, int timeout);
+#else
+static inline bool virtio_gpu_bind(virtio_gpu_state_t *gpu,
+                                   struct vgpu_renderer *client)
+{
+    (void) gpu;
+    return !client;
+}
+
+static inline void virtio_gpu_abort_start(virtio_gpu_state_t *gpu)
+{
+    (void) gpu;
+}
+
+static inline bool virtio_gpu_finish(virtio_gpu_state_t *gpu)
+{
+    (void) gpu;
+    return true;
+}
+
+static inline int virtio_gpu_service(virtio_gpu_state_t *gpu, int timeout)
+{
+    (void) gpu;
+    return timeout;
+}
+#endif
 #endif /* SEMU_HAS(VIRTIOGPU) */
 
 /* ACLINT MTIMER */

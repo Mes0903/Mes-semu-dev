@@ -7,7 +7,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "virtio-gpu.h"
+#include "vgpu-frame.h"
 
 /* Immutable CPU-frame payload published by the VirtIO GPU backend and later
  * consumed by the window backend when it uploads pixels into its own textures.
@@ -25,18 +25,45 @@ struct vgpu_display_cpu_payload {
  * consume the payload it carries.
  */
 struct vgpu_display_payload {
-    struct vgpu_display_cpu_payload cpu;
-    /* TODO: Add a GL/virgl payload when 3D scanout is implemented. The display
-     * bridge currently transports CPU-owned 2D frames only.
-     */
+#if SEMU_HAS(VIRGL)
+    enum { VGPU_DISPLAY_CPU, VGPU_DISPLAY_GPU } kind;
+    uint32_t width, height;
+    union {
+        struct vgpu_gpu_image *image;
+#endif
+        struct vgpu_display_cpu_payload cpu;
+#if SEMU_HAS(VIRGL)
+    };
+#endif
 };
+
+static inline uint32_t vgpu_display_payload_width(
+    const struct vgpu_display_payload *payload)
+{
+#if SEMU_HAS(VIRGL)
+    if (payload->kind == VGPU_DISPLAY_GPU)
+        return payload->width;
+#endif
+    return payload->cpu.width;
+}
+
+static inline uint32_t vgpu_display_payload_height(
+    const struct vgpu_display_payload *payload)
+{
+#if SEMU_HAS(VIRGL)
+    if (payload->kind == VGPU_DISPLAY_GPU)
+        return payload->height;
+#endif
+    return payload->cpu.height;
+}
 
 /* Runtime display commands published by the GPU backend and consumed by the
  * window backend. 'PRIMARY_*' updates the main scanout image, while 'CURSOR_*'
  * updates or moves the separate cursor plane.
  *
- * Clear commands are reliable generation changes, frame/move commands are lossy
- * SPSC queue entries.
+ * Clears are reliable generation changes. Each scanout has a pending
+ * cursor independent of the bounded primary ring. A move can update
+ * a pending image's position without replacing the image.
  */
 enum vgpu_display_cmd_type {
     VGPU_DISPLAY_CMD_PRIMARY_SET = 0,
@@ -48,7 +75,9 @@ enum vgpu_display_cmd_type {
 
 /* One synthesized display bridge command. 'scanout_id' selects which scanout
  * to update, and the union carries the payload or coordinates required by the
- * specific command type above.
+ * specific command type above. Both cursor commands carry the signed
+ * top-left plane origin. The hotspot is the pointer offset within the
+ * image. KMS clients account for it when positioning the plane.
  */
 struct vgpu_display_cmd {
     enum vgpu_display_cmd_type type;
@@ -64,6 +93,7 @@ struct vgpu_display_cmd {
             int32_t y;
             uint32_t hot_x;
             uint32_t hot_y;
+            bool moved; /* A later MOVE applies even if the image fails. */
         } cursor_set;
         struct {
             int32_t x;
@@ -79,15 +109,19 @@ void vgpu_display_publish_cursor_clear(uint32_t scanout_id);
 void vgpu_display_release_cmd(struct vgpu_display_cmd *cmd);
 bool vgpu_display_pop_cmd(struct vgpu_display_cmd *cmd);
 void vgpu_display_set_unavailable(void);
-bool vgpu_display_can_publish(void);
-void vgpu_display_publish_primary_set(uint32_t scanout_id,
+/* A full primary ring can still accept an independent cursor. */
+bool vgpu_display_is_available(void);
+bool vgpu_display_can_publish_primary(void);
+
+/* Both set calls consume the payload, even on a drop (false). */
+bool vgpu_display_publish_primary_set(uint32_t scanout_id,
                                       struct vgpu_display_payload *payload);
-void vgpu_display_publish_cursor_set(uint32_t scanout_id,
+bool vgpu_display_publish_cursor_set(uint32_t scanout_id,
                                      struct vgpu_display_payload *payload,
                                      int32_t x,
                                      int32_t y,
                                      uint32_t hot_x,
                                      uint32_t hot_y);
-void vgpu_display_publish_cursor_move(uint32_t scanout_id,
+bool vgpu_display_publish_cursor_move(uint32_t scanout_id,
                                       int32_t x,
                                       int32_t y);

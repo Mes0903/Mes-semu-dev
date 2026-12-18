@@ -29,9 +29,6 @@
 #if SEMU_HAS(VIRTIOINPUT)
 #include "virtio-input-event.h"
 #endif
-#if SEMU_HAS(VIRTIOGPU)
-#include "vgpu-display.h"
-#endif
 #if SEMU_HAS(VIRTIOINPUT) || SEMU_HAS(VIRTIOGPU)
 #include "window.h"
 #endif
@@ -155,6 +152,20 @@ static void emu_update_vgpu_interrupts(vm_t *vm)
         data->plic.active &= ~IRQ_VGPU_BIT;
     plic_update_interrupts(vm, &data->plic);
 }
+
+/* Device completions can raise an interrupt without another MMIO write.
+ * Recheck runnable harts before sleeping if service changed the IRQ line.
+ */
+static inline int emu_service_vgpu(emu_state_t *emu, int timeout)
+{
+    uint32_t before = emu->vgpu.InterruptStatus;
+    timeout = virtio_gpu_service(&emu->vgpu, timeout);
+    if (before != emu->vgpu.InterruptStatus) {
+        emu_update_vgpu_interrupts(&emu->vm);
+        return 0;
+    }
+    return timeout;
+}
 #endif
 
 static void emu_update_timer_interrupt(hart_t *hart)
@@ -219,6 +230,10 @@ static void emu_update_vfs_interrupts(vm_t *vm)
 static inline void emu_tick_peripherals(emu_state_t *emu)
 {
     vm_t *vm = &emu->vm;
+
+#if SEMU_HAS(VIRTIOGPU)
+    emu_service_vgpu(emu, 0);
+#endif
 
     if (emu->peripheral_update_ctr-- == 0) {
         emu->peripheral_update_ctr = 64;
@@ -902,6 +917,18 @@ static int validate_default_dtb_boot_options(const char *dtb_file,
         vm_init(hart);                            \
     } while (0)
 
+#if SEMU_HAS(VIRTIOINPUT) || SEMU_HAS(VIRTIOGPU)
+static void semu_abort_window(emu_state_t *emu)
+{
+#if SEMU_HAS(VIRTIOGPU)
+    virtio_gpu_abort_start(&emu->vgpu);
+#else
+    (void) emu;
+#endif
+    g_window.window_cleanup();
+}
+#endif
+
 static int semu_init(emu_state_t *emu, int argc, char **argv)
 {
     char *kernel_file;
@@ -1064,23 +1091,30 @@ static int semu_init(emu_state_t *emu, int argc, char **argv)
 #if SEMU_HAS(VIRTIOGPU)
     emu->vgpu.ram = emu->ram;
     virtio_gpu_init(&(emu->vgpu));
-    uint32_t scanout_id =
-        virtio_gpu_register_scanout(&(emu->vgpu), SCREEN_WIDTH, SCREEN_HEIGHT);
-    vgpu_display_set_scanout_count(scanout_id + 1U);
+    virtio_gpu_register_scanout(&(emu->vgpu), SCREEN_WIDTH, SCREEN_HEIGHT);
 #endif
 
 #if SEMU_HAS(VIRTIOINPUT) || SEMU_HAS(VIRTIOGPU)
-    g_window.window_init(headless, SCREEN_WIDTH, SCREEN_HEIGHT);
+    struct window_result window =
+        g_window.window_init(headless, SCREEN_WIDTH, SCREEN_HEIGHT);
+    if (!window.ok)
+        return EXIT_FAILURE;
+#if SEMU_HAS(VIRTIOGPU)
+    if (!virtio_gpu_bind(&emu->vgpu, window.gpu)) {
+        g_window.window_cleanup();
+        return EXIT_FAILURE;
+    }
+#endif
 
     emu->wake_fd[0] = emu->wake_fd[1] = -1;
     if (vm->n_hart > 1 && g_window.window_main_loop) {
         if (pipe(emu->wake_fd) < 0) {
             perror("failed to create emulator wake pipe");
-            g_window.window_cleanup();
+            semu_abort_window(emu);
             return EXIT_FAILURE;
         }
 
-        /* Make the write end non-blocking so 'window_shutdown_sw()' never
+        /* Make the write end non-blocking so 'window_shutdown()' never
          * stalls. The read end remains blocking because 'semu_run()' reads it
          * only after 'poll()' reports 'POLLIN' on the same emulator thread.
          */
@@ -1093,7 +1127,7 @@ static int semu_init(emu_state_t *emu, int argc, char **argv)
             close(emu->wake_fd[0]);
             close(emu->wake_fd[1]);
             emu->wake_fd[0] = emu->wake_fd[1] = -1;
-            g_window.window_cleanup();
+            semu_abort_window(emu);
             return EXIT_FAILURE;
         }
     }
@@ -1118,7 +1152,7 @@ static int semu_init(emu_state_t *emu, int argc, char **argv)
             if (emu->wake_fd[1] >= 0)
                 close(emu->wake_fd[1]);
             emu->wake_fd[0] = emu->wake_fd[1] = -1;
-            g_window.window_cleanup();
+            semu_abort_window(emu);
 #endif
             return 1;
         }
@@ -1134,7 +1168,7 @@ static int semu_init(emu_state_t *emu, int argc, char **argv)
                 if (emu->wake_fd[1] >= 0)
                     close(emu->wake_fd[1]);
                 emu->wake_fd[0] = emu->wake_fd[1] = -1;
-                g_window.window_cleanup();
+                semu_abort_window(emu);
 #endif
                 return 1;
             }
@@ -1668,7 +1702,13 @@ static void semu_run(emu_state_t *emu)
              *
              * When pfd_count==0, poll() acts as a pure sleep mechanism.
              */
+#if SEMU_HAS(VIRTIOGPU)
+            poll_timeout = emu_service_vgpu(emu, poll_timeout);
+#endif
             int nevents = poll(pfds, pfd_count, poll_timeout);
+#if SEMU_HAS(VIRTIOGPU)
+            emu_service_vgpu(emu, 0);
+#endif
 
             if (pfd_count > 0 && nevents > 0) {
                 /* Consume timer expiration events to prevent fd staying
@@ -1776,7 +1816,11 @@ static void semu_run(emu_state_t *emu)
              * available (POLL_IN), process it and forward it to the
              * virtio-net device.
              */
-            int pollout = poll(usr->pfd, usr->pfd_len, 1);
+            int timeout_ms = 1;
+#if SEMU_HAS(VIRTIOGPU)
+            timeout_ms = emu_service_vgpu(emu, timeout_ms);
+#endif
+            int pollout = poll(usr->pfd, usr->pfd_len, timeout_ms);
             if (usr->pfd[0].revents & POLLIN) {
                 virtio_net_recv_from_peer(usr->peer);
             }
@@ -1955,6 +1999,11 @@ static void *emu_thread_func(void *arg)
     else
         semu_run(emu);
 
+#if SEMU_HAS(VIRTIOGPU)
+    if (!virtio_gpu_finish(&emu->vgpu))
+        emu->exit_code = EXIT_FAILURE;
+#endif
+
     /* Unblock 'window_main_loop()' on the main thread so it can return. */
     if (g_window.window_shutdown)
         g_window.window_shutdown();
@@ -2009,7 +2058,7 @@ int main(int argc, char **argv)
         if (pthread_create(&emu_thread, NULL, emu_thread_func, &emu) != 0) {
             fprintf(stderr, "Failed to create emulator thread\n");
             semu_close_wake_pipe(&emu);
-            g_window.window_cleanup();
+            semu_abort_window(&emu);
             return 1;
         }
 

@@ -4,13 +4,10 @@
 #include "device.h"
 #include "virtio-input-codes.h"
 #include "virtio-input-event.h"
-#include "window.h"
+#include "window-sdl.h"
 
 #define VINPUT_CMD_QUEUE_SIZE 1024U
 #define VINPUT_CMD_QUEUE_MASK (VINPUT_CMD_QUEUE_SIZE - 1U)
-
-#define VINPUT_SDL_EVENT_WAIT_TIMEOUT_MS 1 /* ms */
-#define VINPUT_SDL_EVENT_BURST_LIMIT 64U
 
 #define DEF_KEY_MAP(_sdl_scancode, _linux_key) \
     {.sdl_scancode = _sdl_scancode, .linux_key = _linux_key}
@@ -286,114 +283,96 @@ void vinput_reset_host_events(int dev_id)
     }
 }
 
-bool vinput_handle_events(void)
+void vinput_handle_event(const SDL_Event *e)
 {
-    SDL_Event e;
-    uint32_t processed = 0;
     int linux_key;
-
-    /* SDL stays on the main thread. Wait for one event, then drain a bounded
-     * burst so the window loop can still return to GPU display work under
-     * continuous input traffic.
-     */
-    if (!SDL_WaitEventTimeout(&e, VINPUT_SDL_EVENT_WAIT_TIMEOUT_MS))
-        return false;
-
-    do {
-        switch (e.type) {
-        case SDL_QUIT:
-            return true;
-        case SDL_WINDOWEVENT:
-            if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST)
-                g_window.window_set_mouse_grab(false);
-            break;
-        case SDL_KEYDOWN:
-            if (g_window.window_is_mouse_grabbed() &&
-                e.key.keysym.scancode == SDL_SCANCODE_G &&
-                (e.key.keysym.mod & KMOD_CTRL) &&
-                (e.key.keysym.mod & KMOD_ALT)) {
-                g_window.window_set_mouse_grab(false);
-                break;
-            }
-            /* EV_REP is advertised, so the guest kernel drives key repeat.
-             * Drop host autorepeat events to avoid double repeat.
-             */
-            if (e.key.repeat)
-                break;
-            linux_key = vinput_sdl_scancode_to_linux_key(e.key.keysym.scancode);
-            if (linux_key >= 0) {
-                struct vinput_cmd event = {
-                    .type = VINPUT_CMD_KEYBOARD_KEY,
-                    .u.keyboard_key = {.key = (uint32_t) linux_key, .value = 1},
-                };
-                vinput_push_cmd(VINPUT_KEYBOARD_ID, &event);
-            }
-            break;
-        case SDL_KEYUP:
-            linux_key = vinput_sdl_scancode_to_linux_key(e.key.keysym.scancode);
-            if (linux_key >= 0) {
-                struct vinput_cmd event = {
-                    .type = VINPUT_CMD_KEYBOARD_KEY,
-                    .u.keyboard_key = {.key = (uint32_t) linux_key, .value = 0},
-                };
-                vinput_push_cmd(VINPUT_KEYBOARD_ID, &event);
-            }
-            break;
-        case SDL_MOUSEBUTTONDOWN:
-            g_window.window_set_mouse_grab(true);
-            linux_key = vinput_sdl_button_to_linux_key(e.button.button);
-            if (linux_key >= 0) {
-                struct vinput_cmd event = {
-                    .type = VINPUT_CMD_MOUSE_BUTTON,
-                    .u.mouse_button = {.button = (uint32_t) linux_key,
-                                       .pressed = true},
-                };
-                vinput_push_cmd(VINPUT_MOUSE_ID, &event);
-            }
-            break;
-        case SDL_MOUSEBUTTONUP:
-            linux_key = vinput_sdl_button_to_linux_key(e.button.button);
-            if (linux_key >= 0) {
-                struct vinput_cmd event = {
-                    .type = VINPUT_CMD_MOUSE_BUTTON,
-                    .u.mouse_button = {.button = (uint32_t) linux_key,
-                                       .pressed = false},
-                };
-                vinput_push_cmd(VINPUT_MOUSE_ID, &event);
-            }
-            break;
-        case SDL_MOUSEMOTION: {
-            if (!g_window.window_is_mouse_grabbed() ||
-                (e.motion.xrel == 0 && e.motion.yrel == 0))
-                break;
-            struct vinput_cmd event = {
-                .type = VINPUT_CMD_MOUSE_MOTION,
-                .u.mouse_motion = {.dx = e.motion.xrel, .dy = e.motion.yrel},
-            };
-            vinput_push_cmd(VINPUT_MOUSE_ID, &event);
-        } break;
-        case SDL_MOUSEWHEEL: {
-            int dx = e.wheel.x;
-            int dy = e.wheel.y;
-            /* SDL_MOUSEWHEEL_FLIPPED means natural/reversed scrolling —
-             * negate to get standard evdev REL_WHEEL convention.
-             */
-            if (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
-                dx = -dx;
-                dy = -dy;
-            }
-            struct vinput_cmd event = {
-                .type = VINPUT_CMD_MOUSE_WHEEL,
-                .u.mouse_wheel = {.dx = dx, .dy = dy},
-            };
-            vinput_push_cmd(VINPUT_MOUSE_ID, &event);
+    switch (e->type) {
+    case SDL_WINDOWEVENT:
+        if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST)
+            g_window.window_set_mouse_grab(false);
+        break;
+    case SDL_KEYDOWN:
+        if (g_window.window_is_mouse_grabbed() &&
+            e->key.keysym.scancode == SDL_SCANCODE_G &&
+            (e->key.keysym.mod & KMOD_CTRL) && (e->key.keysym.mod & KMOD_ALT)) {
+            g_window.window_set_mouse_grab(false);
             break;
         }
+        /* EV_REP is advertised, so the guest kernel drives key repeat.
+         * Drop host autorepeat events to avoid double repeat.
+         */
+        if (e->key.repeat)
+            break;
+        linux_key = vinput_sdl_scancode_to_linux_key(e->key.keysym.scancode);
+        if (linux_key >= 0) {
+            struct vinput_cmd event = {
+                .type = VINPUT_CMD_KEYBOARD_KEY,
+                .u.keyboard_key = {.key = (uint32_t) linux_key, .value = 1},
+            };
+            vinput_push_cmd(VINPUT_KEYBOARD_ID, &event);
         }
-        processed++;
-    } while (processed < VINPUT_SDL_EVENT_BURST_LIMIT && SDL_PollEvent(&e));
-
-    return false;
+        break;
+    case SDL_KEYUP:
+        linux_key = vinput_sdl_scancode_to_linux_key(e->key.keysym.scancode);
+        if (linux_key >= 0) {
+            struct vinput_cmd event = {
+                .type = VINPUT_CMD_KEYBOARD_KEY,
+                .u.keyboard_key = {.key = (uint32_t) linux_key, .value = 0},
+            };
+            vinput_push_cmd(VINPUT_KEYBOARD_ID, &event);
+        }
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+        g_window.window_set_mouse_grab(true);
+        linux_key = vinput_sdl_button_to_linux_key(e->button.button);
+        if (linux_key >= 0) {
+            struct vinput_cmd event = {
+                .type = VINPUT_CMD_MOUSE_BUTTON,
+                .u.mouse_button = {.button = (uint32_t) linux_key,
+                                   .pressed = true},
+            };
+            vinput_push_cmd(VINPUT_MOUSE_ID, &event);
+        }
+        break;
+    case SDL_MOUSEBUTTONUP:
+        linux_key = vinput_sdl_button_to_linux_key(e->button.button);
+        if (linux_key >= 0) {
+            struct vinput_cmd event = {
+                .type = VINPUT_CMD_MOUSE_BUTTON,
+                .u.mouse_button = {.button = (uint32_t) linux_key,
+                                   .pressed = false},
+            };
+            vinput_push_cmd(VINPUT_MOUSE_ID, &event);
+        }
+        break;
+    case SDL_MOUSEMOTION: {
+        if (!g_window.window_is_mouse_grabbed() ||
+            (e->motion.xrel == 0 && e->motion.yrel == 0))
+            break;
+        struct vinput_cmd event = {
+            .type = VINPUT_CMD_MOUSE_MOTION,
+            .u.mouse_motion = {.dx = e->motion.xrel, .dy = e->motion.yrel},
+        };
+        vinput_push_cmd(VINPUT_MOUSE_ID, &event);
+    } break;
+    case SDL_MOUSEWHEEL: {
+        int dx = e->wheel.x;
+        int dy = e->wheel.y;
+        /* SDL_MOUSEWHEEL_FLIPPED means natural/reversed scrolling —
+         * negate to get standard evdev REL_WHEEL convention.
+         */
+        if (e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED) {
+            dx = -dx;
+            dy = -dy;
+        }
+        struct vinput_cmd event = {
+            .type = VINPUT_CMD_MOUSE_WHEEL,
+            .u.mouse_wheel = {.dx = dx, .dy = dy},
+        };
+        vinput_push_cmd(VINPUT_MOUSE_ID, &event);
+        break;
+    }
+    }
 }
 
 int virtio_input_fill_ev_key_bitmap(uint8_t *bitmap, size_t bitmap_size)
