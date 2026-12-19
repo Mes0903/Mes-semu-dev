@@ -47,6 +47,7 @@ struct vinput_cmd {
         struct {
             int32_t dx;
             int32_t dy;
+            uint32_t generation; /* Ignore motion sampled before a reset. */
         } mouse_motion;
         struct {
             int32_t dx;

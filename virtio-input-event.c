@@ -1,5 +1,6 @@
 #include <SDL.h>
 #include <stdbool.h>
+#include <stdio.h>
 
 #include "device.h"
 #include "virtio-input-codes.h"
@@ -172,6 +173,110 @@ static bool vinput_push_cmd(int dev_id, const struct vinput_cmd *event)
     return true;
 }
 
+/* Only the SDL thread reads or modifies the accumulator. A guest mouse reset
+ * invalidates both withheld and concurrently published motion. */
+static uint32_t mouse_generation;
+
+static struct motion_sample {
+    Uint64 period;
+    Uint64 last;
+    uint32_t generation;
+    SDL_MouseMotionEvent event;
+} motion;
+
+#ifndef SEMU_DEFAULT_MOUSE_HZ
+#define SEMU_DEFAULT_MOUSE_HZ 500
+#endif
+
+void vinput_init_motion(void)
+{
+    unsigned hz = SEMU_DEFAULT_MOUSE_HZ;
+    const char *override = SDL_getenv("SEMU_MOUSE_HZ");
+    if (override) {
+        if (!SDL_strcmp(override, "0"))
+            hz = 0;
+        else if (!SDL_strcmp(override, "250") || !SDL_strcmp(override, "500"))
+            hz = SDL_atoi(override);
+        else
+            fprintf(
+                stderr,
+                "Invalid SEMU_MOUSE_HZ, using %u Hz (expected 0, 250 or 500)\n",
+                hz);
+    }
+
+    motion = (struct motion_sample) {0};
+    if (hz) {
+        motion.period = (SDL_GetPerformanceFrequency() + hz - 1) / hz;
+        /* Allow the first movement to go straight through. */
+        motion.last = SDL_GetPerformanceCounter() - motion.period;
+    }
+}
+
+static void publish_motion(const SDL_MouseMotionEvent *m, uint32_t generation)
+{
+    struct vinput_cmd command = {
+        .type = VINPUT_CMD_MOUSE_MOTION,
+        .u.mouse_motion = {.dx = m->xrel,
+                           .dy = m->yrel,
+                           .generation = generation},
+    };
+    vinput_push_cmd(VINPUT_MOUSE_ID, &command);
+}
+
+void vinput_flush_motion(bool force)
+{
+    if (!motion.event.type)
+        return;
+    if (motion.generation !=
+        __atomic_load_n(&mouse_generation, __ATOMIC_ACQUIRE)) {
+        motion.event.type = 0;
+        return;
+    }
+    Uint64 now = SDL_GetPerformanceCounter();
+    if (!force && now - motion.last < motion.period)
+        return;
+    publish_motion(&motion.event, motion.generation);
+    motion.last = now;
+    motion.event.type = 0;
+}
+
+static bool can_add_delta(int32_t a, int32_t b)
+{
+    int64_t sum = (int64_t) a + b;
+    return !(a < 0 && b > 0) && !(a > 0 && b < 0) && sum >= INT32_MIN &&
+           sum <= INT32_MAX;
+}
+
+static void handle_motion(const SDL_MouseMotionEvent *next)
+{
+    if (!g_window.window_is_mouse_grabbed() || (!next->xrel && !next->yrel))
+        return;
+    uint32_t generation = __atomic_load_n(&mouse_generation, __ATOMIC_ACQUIRE);
+    if (!motion.period) {
+        publish_motion(next, generation);
+        return;
+    }
+    SDL_MouseMotionEvent *prev = &motion.event;
+    if (motion.generation != generation) {
+        prev->type = 0;
+        motion.generation = generation;
+        motion.last = SDL_GetPerformanceCounter() - motion.period;
+    }
+    /* Preserve reversals even within a single report interval. */
+    if (prev->type &&
+        (prev->windowID != next->windowID || prev->which != next->which ||
+         prev->state != next->state || !can_add_delta(prev->xrel, next->xrel) ||
+         !can_add_delta(prev->yrel, next->yrel)))
+        vinput_flush_motion(true);
+    if (prev->type) {
+        prev->xrel += next->xrel;
+        prev->yrel += next->yrel;
+    } else {
+        *prev = *next;
+    }
+    vinput_flush_motion(false);
+}
+
 static bool vinput_all_queues_empty(void)
 {
     for (int i = 0; i < VINPUT_DEV_CNT; i++) {
@@ -222,14 +327,18 @@ bool vinput_pop_cmd(int dev_id, struct vinput_cmd *event)
     uint32_t tail = __atomic_load_n(&queue->tail, __ATOMIC_RELAXED);
     uint32_t head = __atomic_load_n(&queue->head, __ATOMIC_ACQUIRE);
 
-    if (tail == head)
-        return false;
+    while (tail != head) {
+        *event = queue->entries[tail];
+        tail = (tail + 1U) & VINPUT_CMD_QUEUE_MASK;
+        __atomic_store_n(&queue->tail, tail, __ATOMIC_RELEASE);
 
-    *event = queue->entries[tail];
-    tail = (tail + 1U) & VINPUT_CMD_QUEUE_MASK;
-    __atomic_store_n(&queue->tail, tail, __ATOMIC_RELEASE);
-
-    return true;
+        /* Reset can race a sample that SDL has yet to publish. */
+        if (event->type != VINPUT_CMD_MOUSE_MOTION ||
+            event->u.mouse_motion.generation ==
+                __atomic_load_n(&mouse_generation, __ATOMIC_RELAXED))
+            return true;
+    }
+    return false;
 }
 
 bool vinput_rearm_cmd_wake(void)
@@ -254,6 +363,9 @@ bool vinput_may_have_pending_cmds(void)
 
 void vinput_reset_host_events(int dev_id)
 {
+    if (dev_id == VINPUT_MOUSE_ID)
+        __atomic_add_fetch(&mouse_generation, 1U, __ATOMIC_RELEASE);
+
     /* Drop every pending event for this device only. The other device's queue
      * is left intact.
      */
@@ -285,6 +397,8 @@ void vinput_reset_host_events(int dev_id)
 
 void vinput_handle_event(const SDL_Event *e)
 {
+    if (e->type != SDL_MOUSEMOTION)
+        vinput_flush_motion(true);
     int linux_key;
     switch (e->type) {
     case SDL_WINDOWEVENT:
@@ -345,16 +459,9 @@ void vinput_handle_event(const SDL_Event *e)
             vinput_push_cmd(VINPUT_MOUSE_ID, &event);
         }
         break;
-    case SDL_MOUSEMOTION: {
-        if (!g_window.window_is_mouse_grabbed() ||
-            (e->motion.xrel == 0 && e->motion.yrel == 0))
-            break;
-        struct vinput_cmd event = {
-            .type = VINPUT_CMD_MOUSE_MOTION,
-            .u.mouse_motion = {.dx = e->motion.xrel, .dy = e->motion.yrel},
-        };
-        vinput_push_cmd(VINPUT_MOUSE_ID, &event);
-    } break;
+    case SDL_MOUSEMOTION:
+        handle_motion(&e->motion);
+        break;
     case SDL_MOUSEWHEEL: {
         int dx = e->wheel.x;
         int dy = e->wheel.y;

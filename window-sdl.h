@@ -16,6 +16,10 @@ void window_sdl_wake_backend(void);
 #if SEMU_HAS(VIRTIOINPUT)
 void window_sdl_set_mouse_grab(bool grabbed);
 bool window_sdl_is_mouse_grabbed(void);
+/* The SDL thread starts a new stream per window. Service pending motion
+ * even on idle steps, and force delivery before closing the window. */
+void vinput_init_motion(void);
+void vinput_flush_motion(bool force);
 void vinput_handle_event(const SDL_Event *event);
 #endif
 

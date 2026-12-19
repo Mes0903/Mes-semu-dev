@@ -197,9 +197,18 @@ endif
 # virtio-input
 ENABLE_VIRTIOINPUT ?= 1
 ENABLE_INPUT_DEBUG ?= 0
+# Relative mouse report target. Set to 0 to forward every SDL motion event.
+MOUSE_HZ ?= 500
 CFLAGS += -DSEMU_INPUT_DEBUG=$(ENABLE_INPUT_DEBUG)
 $(call set-feature, VIRTIOINPUT)
 ifeq ($(call has, VIRTIOINPUT), 1)
+    ifneq ($(words $(MOUSE_HZ)),1)
+        $(error MOUSE_HZ must be 0, 250 or 500)
+    endif
+    ifeq ($(filter 0 250 500,$(MOUSE_HZ)),)
+        $(error MOUSE_HZ must be 0, 250 or 500)
+    endif
+    CFLAGS += -DSEMU_DEFAULT_MOUSE_HZ=$(strip $(MOUSE_HZ))
     OBJS_EXTRA += virtio-input-event.o
     OBJS_EXTRA += virtio-input.o
 endif

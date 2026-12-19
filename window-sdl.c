@@ -18,6 +18,9 @@ static bool should_exit;
 
 SDL_Window *window_sdl_open(uint32_t width, uint32_t height, Uint32 flags)
 {
+#if SEMU_HAS(VIRTIOINPUT)
+    vinput_init_motion();
+#endif
     visible = SDL_CreateWindow("semu", SDL_WINDOWPOS_UNDEFINED,
                                SDL_WINDOWPOS_UNDEFINED, width, height,
                                SDL_WINDOW_SHOWN | flags);
@@ -173,6 +176,9 @@ void window_sdl_step(bool wait)
                 (e.type == SDL_WINDOWEVENT &&
                  e.window.event == SDL_WINDOWEVENT_CLOSE &&
                  e.window.windowID == SDL_GetWindowID(visible))) {
+#if SEMU_HAS(VIRTIOINPUT)
+                vinput_flush_motion(true);
+#endif
                 window_sdl_shutdown();
                 return;
             }
@@ -182,6 +188,10 @@ void window_sdl_step(bool wait)
         } while (++processed < SDL_EVENT_BURST_LIMIT && SDL_PollEvent(&e));
     }
 
+#if SEMU_HAS(VIRTIOINPUT)
+    /* Service the tail on an idle step, even without a later input event. */
+    vinput_flush_motion(false);
+#endif
 #if SEMU_HAS(VIRTIOGPU)
     drain_display_queue();
 #endif

@@ -112,6 +112,16 @@ with [VirGL enabled](#virgl-3d-acceleration). Use `test-tools.img` for tests
 that need larger third-party tools, such as DirectFB2. Press
 `Ctrl+Alt+G` to release the mouse cursor from the SDL window.
 
+semu combines relative mouse movements at a target of 500 Hz to reduce
+input backlog in busy guests. A direction reversal, button, wheel or key
+event sends pending motion early. Combining motion can change how the
+guest applies pointer acceleration.
+
+Set `MOUSE_HZ` at build time or override it for one run with
+`SEMU_MOUSE_HZ`. Both accept `500`, `250` and `0` (forward each movement).
+For example, use `make MOUSE_HZ=250` or prefix your usual launch command
+with `SEMU_MOUSE_HZ=0` to compare against uncombined input.
+
 Log in as `root`, source the test-tools image environment, and run one of
 the DirectFB2 examples:
 
